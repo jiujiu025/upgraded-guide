@@ -11,7 +11,7 @@
 | 入站列表 → 添加入站（vless + reality） | 生成 UUID / 端口，构造 inbound JSON，`inbounds/add` | `POST /panel/api/inbounds/add` |
 | Xray 设置 → 出站规则 → 加 sk5 落地 | 在模板 `outbounds` 追加 socks5 出站（指向已采购的住宅 IP/端口/账密） | 读模板 → 改 → `POST /panel/xray/update` |
 | 路由规则里绑定入站与出站 | `routing.rules` 追加 `{inboundTag:["inbound-<port>"], outboundTag:"socks-<标签>"}` | 同上（一次保存） |
-| 重启面板 / 重启 Xray | 保存后重启 Xray 使其生效 | `POST /panel/api/server/restartXray` |
+| 重启面板 / 重启 Xray | 保存后重启 Xray 使其生效 | `POST /panel/xray/restartXrayService` |
 | 导出入站链接 | 按 inbound 字段拼 `vless://` 链接，备注写「地区-出口IP」 | 无需接口，本地拼 |
 
 链接格式（与手工导出一致）：
@@ -149,10 +149,82 @@ POST   /api/admin/orders/{id}/retry-transit 补做中转并交付（仅 pending_
 | 入站列表 | `GET /panel/api/inbounds/list` | `obj` 数组，含 `tag`（= `inbound-{port}`） |
 | 读 Xray 模板 | **`POST /panel/xray/`** | `obj` 是**字符串**，解开是 `{xraySetting, inboundTags}` |
 | 存 Xray 模板 | `POST /panel/xray/update`（表单 `xraySetting`） | `{"success":true}` |
-| 重启 Xray | `POST /panel/server/restartXrayService` | 页面上「Restart Xray」按钮就打这个 |
+| 重启 Xray | **`POST /panel/xray/restartXrayService`** | 见 6.6：server 组路径在 2.4.6 上全是 404 |
 | 默认模板 | `GET /panel/setting/getDefaultJsonConfig` | 新面板的初始模板 |
 
 `GET /panel/xray/` 返回的是 183KB 的页面 HTML，早期按 GET 实现会读不到配置——已改成 POST 优先。
+
+## 6.6 重启路径修正（2026-11-29 线上实测）
+
+订单 `ORD-20261129-96B00E88`（US-02-1，入站 52000，出口 96.62.83.49）在交付时卡住：
+
+```
+/panel/server/restartXrayService=404
+/panel/api/server/restartXray=404
+/panel/server/restartXray=404
+```
+
+三个候选路径在 2.4.6 上都不存在。**Xray 相关的接口整体挂在 `/panel/xray/` 组下**，
+重启是 `POST /panel/xray/restartXrayService`（与 `POST /panel/xray/`、`POST /panel/xray/update` 同组）。
+6.5 节那条「页面上按钮打 /panel/server/...」的记录是错的，已更正。
+
+`xui_client.restart_xray()` 一并改了三处判定：
+
+1. 路径顺序改为 xray 组优先，server 组只做老版本回退；
+2. `/panel/` 下 404 = 路径不对，继续试；`{"success": false}` = 面板拒绝，立刻停并带上面板 msg；
+3. 全部 404 时复查 xray 状态与面板「设置」里的重启开关：xray 停了/开关关了要直接说清楚，
+   不能再把「重启被关掉」报成「路径不存在」。此前曾把 `restartXrayOnWeb=false`
+   误读成 `true`（字段包在 `obj.xraySetting` 里，老版本才平铺），实际表现正好相反。
+
+覆盖用例：`tests/test_xui_restart.py`（11 条）。
+
+**教训**：入站建成、模板保存成功，只差重启 —— 这种"只差一步"最容易被误判为成功。
+现在重启失败一定抛 `XUI_RESTART`，订单留在 `inbound_created`，后台重试只补出站与路由。
+
+## 6.7 待开通中转的自动重试与逐步日志（2026-11-29）
+
+### 自动重试
+
+`app/tasks/transit.py` + 任务注册表里的 `transit_retry`（默认每 15 分钟一轮），
+把停在 `pending_transit` 的单自动补完，人工重试（接口 + 页面按钮）**全部保留**。
+
+| 约束 | 取值 | 理由 |
+| --- | --- | --- |
+| 每轮上限 | `TRANSIT_RETRY_BATCH_LIMIT=3` | 每次成功都要重启 Xray，同机客户瞬断 1–3 秒 |
+| 同机限制 | 一轮内同一 `transit_vps` 最多重启一次 | 剩下的单留到下一轮，避免连续踢客户 |
+| 退避 | 失败 1 次等 15 分钟、2 次 30 分钟、3 次起 60 分钟封顶 | 一张"凭据坏了"的单不能每轮炸一次机 |
+| 上限 | `TRANSIT_RETRY_MAX_ATTEMPTS=8` 次后停止自动重试 | 再试下去只是噪音，转人工 |
+| 开关 | `TRANSIT_RETRY_ENABLED=true`（默认开） | 它不产生新的扣款，只补已有 IP 的单 |
+
+三条硬边界不变：只处理 `pending_transit` 且已有 `transit_provisions` 记录的单；
+全程不调用上游下单接口；失败一律保持 `pending_transit`，**绝不标 failed**。
+
+放弃自动重试时把 `error_code` 打成 `TRANSIT_RETRY_EXHAUSTED` 并只写一条
+`transit_retry_exhausted` 日志（靠这个标记去重，避免每轮刷同一条）。
+
+### 逐步日志
+
+`_provision_one` 现在每个步骤一条 `system_logs`（`category=transit`）：
+
+| action | 时机 | 关键字段 |
+| --- | --- | --- |
+| `transit_port_allocated` | 分配端口 | 机器、端口段、出口 IP |
+| `transit_inbound_created` / `transit_inbound_reused` | 建入站 / 复用已有入站 | 入站 id、端口、remark |
+| `transit_outbound_added` | 追加 socks 出站 | 出站 tag、出口 IP:端口、出站总数 |
+| `transit_route_added` | 追加路由 | 入站 tag → 出站 tag、插入位置、规则总数 |
+| `transit_template_saved` | 保存模板 | 出站/路由数（并提示同机瞬断） |
+| `transit_restart_ok` | 重启成功 | 机器名 |
+| `transit_configured` | 整条配好 | 入口、出口、耗时、第几次尝试 |
+| `transit_step_failed` | 任一步失败 | 步骤名 + 错误码 + 面板/端口/出口 |
+
+`transit_provisions` 新增 `attempt_count / last_attempt_at / last_error_step`：
+页面「待配中转」直接显示"卡在哪一步、试了几次、还有几分钟自动重试"，
+不用去翻系统日志。失败时 `error_message` 也带 `[步骤名]` 前缀。
+
+交付与采购环节同样补齐：`transit_retry_start / succeeded / failed`、
+`transit_delivered`、`line_created`（每条线路一条）、`delivery_slot_rejected`（占位失败）。
+
+迁移：`0041_transit_attempts`。
 
 ## 7. 验收
 

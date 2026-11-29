@@ -39,12 +39,21 @@ XRAY_UPDATE_PATHS = (
     "/panel/xray/update",
     "/panel/api/xray/update",
 )
-# 重启：2.4.6 页面上「Restart Xray」按钮打的是 server/restartXrayService（相对 /panel/）
+# 重启：新版 3x-ui 的 Xray 接口都在 /panel/xray/ 组下（2026-11-29 线上实测）：
+#   /panel/server/restartXrayService → 404
+#   /panel/api/server/restartXray    → 404
+#   /panel/server/restartXray        → 404
+# 页面上的「Restart Xray」打的是 /panel/xray/restartXrayService；老的 server 组路径
+# 留在末尾做回退，兼容 1.x / 2.3。
 RESTART_PATHS = (
+    "/panel/xray/restartXrayService",
     "/panel/server/restartXrayService",
     "/panel/api/server/restartXray",
-    "/panel/server/restartXray",
 )
+# 面板「设置」里的 Xray 重启开关关掉时，上面这些路径一律返回 404（与「路径不存在」同码）。
+# 读 webSetting 是为了把这种情况说清楚，否则运维只会看到三条 404。
+XRAY_SETTING_PATHS = ("/panel/setting/xraySetting",)
+SERVER_STATUS_PATHS = ("/panel/api/server/status", "/panel/server/status")
 
 DEFAULT_TIMEOUT = 20.0
 
@@ -68,6 +77,19 @@ class XuiConfigError(XuiError):
 
     def __init__(self, message: str, *, code: str = "XUI_BAD_RESPONSE"):
         super().__init__(message, code=code)
+
+
+class XuiRestartDisabled(XuiError):
+    """面板「设置」里关掉了 Xray 重启：模板保存了但 Xray 没重载。
+
+    这不是网络或路径问题，改代码没用——必须去面板把开关打开，或者在机器上重启 xray。
+    """
+
+    def __init__(self, message: str = "面板已关闭 Xray 重启：模板已保存但未生效。"):
+        super().__init__(
+            message + "请到面板「设置 → Xray 相关设置」打开「允许重启 Xray」，或在机器上重启 xray 后重试。",
+            code="XUI_RESTART_DISABLED",
+        )
 
 
 def loads_field(value: Any) -> dict:
@@ -278,15 +300,84 @@ class XuiClient:
         raise XuiError("保存 Xray 模板失败（" + "，".join(errors) + "）", code="XUI_SAVE_TEMPLATE")
 
     def restart_xray(self) -> None:
-        """保存模板后必须重启才生效。重启会让同机客户瞬断，调用方要合并变更。"""
+        """保存模板后必须重启才生效。重启会让同机客户瞬断，调用方要合并变更。
+
+        2026-11-29 线上事故（ORD-20261129-96B00E88）后重写的判定规则：
+        - 新版 3x-ui 的 Xray 接口全在 ``/panel/xray/`` 组下，页面上的「Restart Xray」
+          打的就是 ``/panel/xray/restartXrayService``；server 组路径只在老版本存在；
+        - ``/panel/`` 下 404 = "这个版本没这个路径"，可以继续试下一个；
+        - ``{"success": false}`` = 服务端明确拒绝（xray 没在跑 / 开关关着），换路径无用；
+        - 全部 404 时要再查一次 xray 状态与面板开关，把「到底为什么」写进错误里，
+          不能只报三条 404 —— 那会把"重启被关掉"伪装成"路径不存在"。
+        - 绝不能静默成功：出站/路由已保存但 Xray 没重载，客户连上去就是不通。
+        """
         self.login()
+        if self._restart_switch_off():
+            raise XuiRestartDisabled()
         errors: list[str] = []
         for path in RESTART_PATHS:
-            status, _body = self._raw("POST", path, expect_json=False)
-            if status < 400:
-                return
+            status, body = self._raw("POST", path)
             errors.append(f"{path}={status}")
-        raise XuiError("重启 Xray 失败（" + "，".join(errors) + "）", code="XUI_RESTART")
+            if status < 400:
+                if isinstance(body, dict) and body.get("success") is False:
+                    raise XuiError(
+                        f"重启 Xray 被面板拒绝：{body.get('msg') or body}",
+                        code="XUI_RESTART", status=status,
+                    )
+                return
+        raise self._restart_failure(errors)
+
+    def _restart_failure(self, errors: list[str]) -> XuiError:
+        """全部候选路径都没通时，给出可执行的失败原因。"""
+        detail = "，".join(errors)
+        if self._xray_stopped():
+            return XuiError(
+                f"Xray 未在运行，重启也没有成功：请到面板「设置」里启动 Xray，"
+                f"或在机器上执行 x-ui 检查进程（{detail}）",
+                code="XUI_RESTART",
+            )
+        return XuiError(f"重启 Xray 失败（{detail}）", code="XUI_RESTART")
+
+    def _xray_stopped(self) -> bool:
+        """xray 是否处于停止状态。查不到按"没停"处理，不要误报。"""
+        try:
+            return not self._xray_running()
+        except XuiError:
+            return False
+
+    def _restart_switch_off(self) -> bool:
+        """面板是否关掉了 Xray 重启。探测失败一律按"开着"处理，不拦正常交付。"""
+        try:
+            if not self._xray_running():
+                return False
+            for path in XRAY_SETTING_PATHS:
+                status, body = self._raw("GET", path)
+                if status != 200 or not isinstance(body, dict) or body.get("success") is False:
+                    continue
+                obj = body.get("obj")
+                if not isinstance(obj, dict):
+                    continue
+                # 新版把 web 设置包在 xraySetting 里，老版本直接平铺
+                inner = obj.get("xraySetting")
+                settings = inner if isinstance(inner, dict) else obj
+                # 字段名随版本变过：restartXrayOnWeb / xrayRestartEnabled 都见过，
+                # 缺字段时当成开着（旧版本没有这个开关）
+                for key in ("restartXrayOnWeb", "xrayRestartEnabled", "restartXray"):
+                    if key in settings:
+                        return not bool(settings.get(key))
+                return False
+        except XuiError:
+            return False
+        return False
+
+    def _xray_running(self) -> bool:
+        for path in SERVER_STATUS_PATHS:
+            method = "POST" if path.startswith("/panel/api/") else "GET"
+            status, body = self._raw(method, path)
+            if status != 200 or not isinstance(body, dict) or body.get("success") is False:
+                continue
+            state = str(((body.get("obj") or {}).get("xray") or {}).get("state") or "").lower()
+            return state not in ("stop", "stopped", "error")
 
 
 def _extract_template(body: Any) -> dict:
