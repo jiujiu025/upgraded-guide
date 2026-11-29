@@ -13,6 +13,7 @@ import {
   ChevronLeft,
   ChevronRight,
   CircleDollarSign,
+  Copy,
   Database,
   Gauge,
   Inbox,
@@ -456,6 +457,18 @@ async function copyInviteLink(item) {
   } catch {
     // 非 HTTPS 下 clipboard 不可用：直接展示链接让销售手动复制。
     inviteError.value = `复制失败，请手动复制：${link}`;
+  }
+}
+// 交付信息要一键复制：客户经理经常是截屏/手抄发给客户，手抄 60 位
+// 链接几乎必错。失败时如实提示并回退到"选中这段文本"，不假装成功。
+async function copyDelivery(field, label) {
+  const text = detail.value?.[field];
+  if (!text) return;
+  try {
+    await navigator.clipboard.writeText(text);
+    showSuccess(`${label}已复制`);
+  } catch {
+    showSuccess(`复制失败，请手动选中${label}复制`);
   }
 }
 function startTouch(item) {
@@ -1643,11 +1656,25 @@ onMounted(load);
               <dl v-else class="credential-list">
                 <div>
                   <dt>节点链接</dt>
-                  <dd class="credential-copy">{{ detail.node_link || "—" }}</dd>
+                  <dd class="credential-copy">
+                    <span class="credential-text">{{ detail.node_link || "—" }}</span>
+                    <button
+                      v-if="detail.node_link" class="copy-button" type="button"
+                      :aria-label="`复制节点链接`" title="复制节点链接"
+                      @click="copyDelivery('node_link', '节点链接')"
+                    ><Copy :size="13" />复制</button>
+                  </dd>
                 </div>
                 <div>
                   <dt>订阅地址</dt>
-                  <dd class="credential-copy">{{ detail.subscription_url || "—" }}</dd>
+                  <dd class="credential-copy">
+                    <span class="credential-text">{{ detail.subscription_url || "—" }}</span>
+                    <button
+                      v-if="detail.subscription_url" class="copy-button" type="button"
+                      :aria-label="`复制订阅地址`" title="复制订阅地址"
+                      @click="copyDelivery('subscription_url', '订阅地址')"
+                    ><Copy :size="13" />复制</button>
+                  </dd>
                 </div>
               </dl>
               <div
