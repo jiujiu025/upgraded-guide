@@ -36,6 +36,10 @@ class Settings(BaseSettings):
     # 见 registration_service.enforce_login_rate_limit 的说明。
     login_ip_rate_limit: int = 30
     registration_rate_limit: int = 5
+    # 销售自助注册：开通后 /public/register-sales 才收单，否则 403。关掉随时能关，
+    # 已注册待审的申请不受影响（后台仍能同意/拒绝）。
+    sales_self_register_enabled: bool = True
+    sales_register_rate_limit: int = 3
     # 公开只读接口（产品列表、算价预览）的每 IP 每分钟上限：这两个口不需要登录，
     # 不设限就等于把算价逻辑开放给任何人刷。
     public_rate_limit: int = 60
@@ -73,6 +77,14 @@ class Settings(BaseSettings):
     supplier_quote_ttl_minutes: int = 1440
     supplier_inventory_batch_size: int = 10
     supplier_snapshot_retention_days: int = 7
+    # 待开通中转的自动重试。中转失败后订单会停在 pending_transit，靠这个任务补。
+    # 默认开启：它只补"已买过 IP 的单"，不会产生新的扣款，因此不像自动采购那样需要
+    # 人工开关；但每次重试成功都要重启一次 Xray（同机客户瞬断 1-3 秒），所以批量上限
+    # 很小、失败后按指数退避（15 → 30 → 60 分钟封顶），避免一张配不好的单反复炸机。
+    transit_retry_enabled: bool = True
+    transit_retry_interval_minutes: int = 15
+    transit_retry_batch_limit: int = 3
+    transit_retry_max_attempts: int = 8
     scheduler_enabled: bool = True
     scheduler_poll_seconds: int = 60
     task_lock_ttl_seconds: int = 900
@@ -95,6 +107,8 @@ class Settings(BaseSettings):
         self._parse_trusted_proxy_networks()
         if self.login_rate_limit < 1 or self.registration_rate_limit < 1 or self.rate_limit_window_seconds < 1:
             raise ValueError("限流次数和时间窗口必须为正整数")
+        if self.sales_register_rate_limit < 1:
+            raise ValueError("销售注册限流次数必须为正整数")
         if self.login_ip_rate_limit < self.login_rate_limit:
             raise ValueError("登录 IP 总量上限不得小于单账号登录限流次数")
         if self.jwt_expire_minutes != 10 or self.refresh_session_days != 7:

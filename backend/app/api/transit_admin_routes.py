@@ -22,6 +22,7 @@ from app.models import CustomerLine, Order, TransitProvision, TransitRoute, Tran
 from app.services.audit_service import write_audit
 from app.services.procurement_service import deliver_pending_transit
 from app.services.settings_service import auto_procurement_enabled
+from app.tasks.transit import transit_retry_summary
 from app.services.transit_credentials import (
     TransitCredentialError,
     decrypt_transit_secret,
@@ -135,6 +136,8 @@ def transit_summary(db: Session = Depends(get_db), user: User = Depends(require_
         "pending_transit_orders": db.scalar(
             select(func.count()).select_from(Order).where(Order.status == "pending_transit")
         ) or 0,
+        # 自动重试的现状：开着没有、多久一轮、哪些单已经放弃自动重试
+        "transit_retry": transit_retry_summary(db),
     }
 
 
@@ -314,6 +317,19 @@ def update_transit_route(country_code: str, payload: TransitRouteIn, db: Session
             "is_enabled": payload.is_enabled, "note": payload.note}
 
 
+def _next_retry_minutes(provision) -> int | None:
+    """还有几分钟轮到这张单自动重试；人工重试随时可用，不受这个数限制。"""
+    from datetime import timedelta
+
+    from app.models.base import utcnow
+    from app.tasks.transit import backoff_minutes
+
+    if provision.last_attempt_at is None:
+        return 0
+    due = provision.last_attempt_at + timedelta(minutes=backoff_minutes(provision.attempt_count or 0))
+    return max(0, int((due - utcnow()).total_seconds() // 60))
+
+
 @router.get("/transit/provisions")
 def list_transit_provisions(
     status: str | None = Query(default=None, max_length=20),
@@ -340,6 +356,11 @@ def list_transit_provisions(
             "remark": provision.remark,
             "error_code": provision.error_code,
             "error_message": provision.error_message,
+            # 卡在哪一步、自动重试了几次、下次什么时候再试——页面不用翻系统日志
+            "last_error_step": provision.last_error_step,
+            "attempt_count": provision.attempt_count or 0,
+            "last_attempt_at": provision.last_attempt_at,
+            "next_retry_in_minutes": _next_retry_minutes(provision),
         }
         for provision, order_no, vps_name in rows
     ]

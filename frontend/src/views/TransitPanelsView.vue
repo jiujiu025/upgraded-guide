@@ -31,7 +31,8 @@ const panels = ref([])
 const loading = ref(true)
 const error = ref('')
 const notice = ref('')
-const summary = ref({ auto_procurement_enabled: false, panels: 0, enabled_panels: 0, pending_transit_orders: 0 })
+const summary = ref({ auto_procurement_enabled: false, panels: 0, enabled_panels: 0, pending_transit_orders: 0, transit_retry: null })
+const retryInfo = computed(() => summary.value.transit_retry || null)
 
 const routes = ref([])
 const routesLoading = ref(false)
@@ -307,6 +308,15 @@ async function changePinnedPanel(route, value) {
   await saveRoute(route, { pinned_vps_id: value ? Number(value) : null })
 }
 
+// 自动重试的快照：让人一眼看出"这张单会不会自己好、什么时候好"。
+// 试满上限的单已经停止自动重试（error_code=TRANSIT_RETRY_EXHAUSTED），只能人工处理。
+function retryHint(item) {
+  if (item.error_code === 'TRANSIT_RETRY_EXHAUSTED') return `已试 ${item.attempt_count} 次，自动重试已停止`
+  if (!item.attempt_count) return '尚未重试'
+  if (item.next_retry_in_minutes > 0) return `已试 ${item.attempt_count} 次，约 ${item.next_retry_in_minutes} 分钟后重试`
+  return `已试 ${item.attempt_count} 次，下一轮自动重试`
+}
+
 async function loadProvisions() {
   provisionsLoading.value = true
   try {
@@ -413,6 +423,10 @@ onMounted(loadPanels)
           属于资金开关，这里不代开。
         </span>
         <em v-if="summary.pending_transit_orders">还有 {{ summary.pending_transit_orders }} 张订单待配中转</em>
+        <em v-if="summary.pending_transit_orders && retryInfo">
+          自动重试{{ retryInfo.enabled ? `每 ${retryInfo.interval_minutes} 分钟最多 ${retryInfo.batch_limit} 单` : '已关闭' }}<template
+            v-if="retryInfo.has_exhausted">，有单已试满 {{ retryInfo.max_attempts }} 次转人工</template>
+        </em>
       </div>
     </div>
 
@@ -551,13 +565,17 @@ onMounted(loadPanels)
       <p v-if="provisionsLoading" class="tp-empty">正在读取中转记录…</p>
       <p v-else-if="!provisions.length" class="tp-empty">没有待配中转的订单。</p>
       <div v-else class="tp-table wide">
-        <div class="tp-tr tp-th"><span>订单</span><span>线路</span><span>面板</span><span>出口 IP</span><span>状态</span><span>原因</span><span>操作</span></div>
+        <div class="tp-tr tp-th"><span>订单</span><span>线路</span><span>面板</span><span>出口 IP</span><span>卡在哪一步</span><span>自动重试</span><span>原因</span><span>操作</span></div>
         <div v-for="item in provisions" :key="item.id" class="tp-tr">
           <span class="tp-country">{{ item.order_no || `#${item.order_id}` }}</span>
           <span>第 {{ item.line_index }} 条</span>
           <span>{{ item.vps_name || '—' }}<template v-if="item.inbound_port"> · {{ item.inbound_port }}</template></span>
           <span>{{ item.exit_ip || '—' }}</span>
-          <span><em class="tp-badge" :data-tone="PROVISION_TONE[item.status] || 'wait'">{{ PROVISION_LABELS[item.status] || item.status }}</em></span>
+          <span>
+            <em class="tp-badge" :data-tone="PROVISION_TONE[item.status] || 'wait'">{{ PROVISION_LABELS[item.status] || item.status }}</em>
+            <small class="tp-step">{{ item.last_error_step || '—' }}</small>
+          </span>
+          <span class="tp-note">{{ retryHint(item) }}</span>
           <span class="tp-note">{{ item.error_message || '—' }}</span>
           <span>
             <button
@@ -716,11 +734,12 @@ onMounted(loadPanels)
 @keyframes tp-spin{to{transform:rotate(360deg)}}
 .tp-table{border:1px solid #dbe5e0;border-radius:8px;background:#fff;overflow:hidden}
 .tp-tr{display:grid;grid-template-columns:110px 130px 190px 70px minmax(0,1fr);gap:12px;align-items:center;padding:10px 16px;border-top:1px solid #eef3f0;font-size:12px}
-.tp-table.wide .tp-tr{grid-template-columns:150px 70px 150px 120px 150px minmax(0,1fr) 110px}
+.tp-table.wide .tp-tr{grid-template-columns:150px 70px 140px 110px 130px 120px minmax(0,1fr) 110px}
 .tp-tr:first-child{border-top:0}
 .tp-th{background:#f7faf8;color:#7c8f86;font-size:10px;font-weight:650;letter-spacing:.04em}
 .tp-country{font-weight:650}
 .tp-note{color:#7c8f86;font-size:11px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.tp-step{display:block;margin-top:2px;color:#7c8f86;font-size:10px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .tp-tr select{min-height:30px;padding:0 8px;border:1px solid #d3e0d9;border-radius:5px;background:#fff;font-size:12px}
 .tp-badge{padding:2px 7px;border-radius:99px;font-size:10px;font-style:normal;font-weight:650;white-space:nowrap}
 .tp-badge[data-tone="ok"]{background:#e7f6ee;color:#176b58}

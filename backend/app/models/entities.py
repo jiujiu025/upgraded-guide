@@ -22,6 +22,10 @@ class User(TimestampMixin, Base):
     locked_until: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     auth_version: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     must_change_password: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    # 销售自助注册的审核备注（申请理由 / 拒绝原因）。customer / admin 账号恒为 None。
+    # 只有 super_admin 能审批，见 docs/销售自主注册与审核设计.md。
+    sales_apply_note: Mapped[str | None] = mapped_column(String(500), nullable=True)
+    sales_reviewed_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     security_question_1: Mapped[str | None] = mapped_column(String(40), nullable=True)
     security_answer_hash_1: Mapped[str | None] = mapped_column(String(255), nullable=True)
     security_question_2: Mapped[str | None] = mapped_column(String(40), nullable=True)
@@ -838,6 +842,11 @@ class TransitProvision(TimestampMixin, Base):
     error_code: Mapped[str | None] = mapped_column(String(60), nullable=True)
     error_message: Mapped[str | None] = mapped_column(String(500), nullable=True)
     line_id: Mapped[int | None] = mapped_column(Integer, nullable=True, index=True)
+    # 重试计数：定时任务靠它做退避，避免一张配不好的单每 15 分钟重启一遍 Xray。
+    # 人工点重试不计入（人工是"我现在就要"，退避只约束机器）。
+    attempt_count: Mapped[int] = mapped_column(Integer, default=0, server_default="0", nullable=False)
+    last_attempt_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    last_error_step: Mapped[str | None] = mapped_column(String(40), nullable=True)
 
 
 class ImpersonationSession(TimestampMixin, Base):
@@ -921,3 +930,85 @@ class TransitBackup(TimestampMixin, Base):
     restored_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     restored_to_vps_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
     error_message: Mapped[str | None] = mapped_column(String(500), nullable=True)
+
+
+class IpAsset(TimestampMixin, Base):
+    """IP 资源池里的一条 IP 台账。
+
+    为什么单独建表而不是从 ``procurements`` 反查：
+    采购记录只存 ip/port、不存密码，而且是"一次采购"的凭据；资源池要回答的是
+    "这个 IP 现在是谁在用、从哪来、转过给哪台面板"，生命周期比采购长得多。
+    手动录入的 IP 更是完全没有采购记录，必须有独立落点。
+
+    三条不变式：
+
+    - 一个 IP（+端口）在池里只有一条记录，靠唯一约束兜底，重复入库直接跳过；
+    - ``status`` 只有四个值：idle（空闲）/ reserved（已占位待交付）/ in_use（已分配给客户）/
+      disabled（人工停用）；转发到面板本身不改 status，改的是 ``IpForward``；
+    - 客户线路是 ``CustomerLine``，这里只做**引用**（``line_id``），不重复存线路字段。
+    """
+
+    __tablename__ = "ip_assets"
+    __table_args__ = (
+        UniqueConstraint("ip", "port", name="uq_ip_asset_ip_port"),
+    )
+
+    ip: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    port: Mapped[int] = mapped_column(Integer, default=0, server_default="0", nullable=False)
+    # socks5 账密（加密）。上游采购与手动录入都可能有，也可能没有（部分直连 IP）
+    encrypted_credentials: Mapped[str | None] = mapped_column(Text, nullable=True)
+
+    # supplier（上游采购）/ manual（后台手动录入）
+    source: Mapped[str] = mapped_column(String(20), default="supplier", server_default="supplier",
+                                        nullable=False, index=True)
+    supplier_id: Mapped[int | None] = mapped_column(ForeignKey("suppliers.id"), nullable=True, index=True)
+    # 上游单号 / 手动录入时的备注来源，出问题凭它去对账
+    source_ref: Mapped[str | None] = mapped_column(String(80), nullable=True, index=True)
+    procurement_id: Mapped[int | None] = mapped_column(ForeignKey("procurements.id"), nullable=True, index=True)
+
+    region_id: Mapped[int | None] = mapped_column(ForeignKey("regions.id"), nullable=True, index=True)
+    country_code: Mapped[str | None] = mapped_column(String(10), nullable=True, index=True)
+    country_name: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    city_name: Mapped[str | None] = mapped_column(String(160), nullable=True, index=True)
+    # 号段（CIDR 或 /24 前缀）：客户按号段挑 IP，也是"上游没有的号段要手动补"的筛选键
+    segment: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)
+    # 手动录入时标注属性：原生 / 住宅 / 机房；上游采购按商品分类回填
+    ip_type: Mapped[str | None] = mapped_column(String(30), nullable=True, index=True)
+
+    status: Mapped[str] = mapped_column(String(20), default="idle", server_default="idle",
+                                        nullable=False, index=True)
+    customer_id: Mapped[int | None] = mapped_column(ForeignKey("customers.id"), nullable=True, index=True)
+    order_id: Mapped[int | None] = mapped_column(ForeignKey("orders.id"), nullable=True, index=True)
+    line_id: Mapped[int | None] = mapped_column(Integer, nullable=True, index=True)
+    expires_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    note: Mapped[str | None] = mapped_column(String(300), nullable=True)
+
+
+class IpForward(TimestampMixin, Base):
+    """把一个池里的 IP 转发到某台中转面板的记录（入站 + socks 出站 + 路由）。
+
+    与 ``TransitProvision`` 的区别：那个绑定在"客户订单的第 N 条线路"上，
+    这个绑定在"池里的某个 IP"上——运营可以先转发、后分配客户，也可以只转发不分配。
+
+    一个 IP 可以先后有多次转发，但同一时刻只有 ``active`` 那条生效；
+    重新转发会先把旧记录标成 ``superseded``，不会留两条抢同一个出口。
+    """
+
+    __tablename__ = "ip_forwards"
+
+    asset_id: Mapped[int] = mapped_column(ForeignKey("ip_assets.id", ondelete="CASCADE"),
+                                          nullable=False, index=True)
+    transit_vps_id: Mapped[int | None] = mapped_column(ForeignKey("transit_vps.id"), nullable=True, index=True)
+    # pending / configured / failed / superseded
+    status: Mapped[str] = mapped_column(String(20), default="pending", server_default="pending",
+                                        nullable=False, index=True)
+    inbound_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    inbound_port: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    outbound_tag: Mapped[str | None] = mapped_column(String(80), nullable=True)
+    node_link: Mapped[str | None] = mapped_column(Text, nullable=True)
+    remark: Mapped[str | None] = mapped_column(String(160), nullable=True)
+    exit_ip: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    error_code: Mapped[str | None] = mapped_column(String(60), nullable=True)
+    error_message: Mapped[str | None] = mapped_column(String(500), nullable=True)
+    last_error_step: Mapped[str | None] = mapped_column(String(40), nullable=True)
+    created_by: Mapped[int | None] = mapped_column(ForeignKey("users.id"), nullable=True)

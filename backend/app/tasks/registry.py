@@ -7,7 +7,7 @@ from typing import Callable
 from sqlalchemy.orm import Session
 
 from app.core.config import get_settings
-from app.tasks import lines, notifications, orders, payments, suppliers, wallet
+from app.tasks import lines, notifications, orders, payments, suppliers, transit, wallet
 
 
 @dataclass(frozen=True)
@@ -64,6 +64,15 @@ def _notification_dispatch(db: Session, now: datetime) -> dict:
     return notifications.notification_dispatch(db, now)
 
 
+def _transit_retry(db: Session, now: datetime) -> dict:
+    settings = get_settings()
+    return transit.retry_pending_transit(
+        db, now=now,
+        limit=settings.transit_retry_batch_limit,
+        max_attempts=settings.transit_retry_max_attempts,
+    )
+
+
 def _purge_system_logs(db: Session, now: datetime) -> dict:
     """系统日志只留 30 天：它是排障用的，不是账本，没必要无限增长。"""
     from app.services.log_service import purge_old
@@ -88,6 +97,10 @@ SPECS = (
     TaskSpec("line_expiry_reminders", "线路到期提醒", 360, _line_expiry_reminders),
     # 通知分发：站内信落库后 1 分钟内推到企微等渠道；幂等靠投递流水唯一约束。
     TaskSpec("notification_dispatch", "通知渠道分发", 1, _notification_dispatch),
+    # 待开通中转自动重试。排在这里是因为它要改面板模板并重启 Xray：
+    # 每轮最多 3 单、同机每轮只重启一次，别和上面的关单/到期挤在一起。
+    TaskSpec("transit_retry", "待开通中转自动重试",
+              get_settings().transit_retry_interval_minutes, _transit_retry),
     TaskSpec("supplier_catalog_refresh", "供应商目录刷新", 360, _supplier_catalog_refresh),
     TaskSpec("supplier_quotes_refresh", "供应商报价刷新", 360, _supplier_quotes_refresh),
     TaskSpec("supplier_inventory_refresh", "供应商库存刷新（按国家轮转）", 30, _supplier_inventory_refresh),

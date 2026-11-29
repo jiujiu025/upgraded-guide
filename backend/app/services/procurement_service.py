@@ -25,6 +25,7 @@ from app.models import (
     CatalogCityOption,
     Customer,
     CustomerLine,
+    IpAsset,
     Node,
     Order,
     Procurement,
@@ -154,8 +155,10 @@ def _await_transit(db: Session, *, order: Order, record: Procurement, customer: 
     write_audit(db, None, "procure_awaiting_transit", "order", order.id,
                 f"上游单号={upstream_no}; 原因={str(exc)[:200]}")
     write_log(db, "error", "transit", "transit_provision_failed",
-              f"订单 {order.order_no} 中转未完成：{type(exc).__name__}",
-              detail=f"上游单号={upstream_no}\n{exc}"[:1500], order_id=order.id)
+              f"订单 {order.order_no} 中转未完成：{record.error_code}",
+              detail=f"上游单号={upstream_no}\n出口已买，不会重复扣款；"
+                     f"下一步：后台「中转面板 → 待配中转」重试（定时任务也会自动重试）\n"
+                     f"{type(exc).__name__}: {exc}"[:1500], order_id=order.id)
     db.commit()
     if customer is not None:
         notify_order_parties(
@@ -190,6 +193,12 @@ def _create_customer_lines(
     created: list[int] = []
     for index, account in enumerate(accounts, start=1):
         if not claim_delivery_slot(db, order.id, now):
+            # 占位失败说明数量已满或订单不在可交付状态——这是"多发了一条"的最后一道闸，
+            # 必须留痕，否则客户会收到比订单更少的线路而没人知道为什么。
+            write_log(db, "warning", "procurement", "delivery_slot_rejected",
+                      f"订单 {order.order_no} 第 {index} 条交付占位失败，已停止继续生成线路",
+                      detail=f"已交付={order.delivered_quantity} 订购={order.quantity} 状态={order.status}",
+                      order_id=order.id)
             break
         db.expire(order)
         db.refresh(order)
@@ -228,7 +237,70 @@ def _create_customer_lines(
             _link_provision(db, order.id, index, line.id)
         if order.delivered_line_id is None:
             order.delivered_line_id = line.id
+        # 台账回填"谁在用"：同一个 IP 在资源池里从此显示为使用中 + 客户名。
+        # 找不到台账（例如入池那一步失败了）不影响交付，只留一条日志。
+        asset = db.scalar(select(IpAsset).where(
+            IpAsset.ip == static_ip, IpAsset.port == int(getattr(account, "port", 0) or 0),
+        ))
+        if asset is not None:
+            asset.status = "in_use"
+            asset.customer_id = order.customer_id
+            asset.order_id = order.id
+            asset.line_id = line.id
+            db.flush()
+        else:
+            write_log(db, "warning", "ip_pool", "asset_not_found",
+                      f"订单 {order.order_no} 第 {index} 条线路的出口 {static_ip} 不在资源池台账里",
+                      detail="线路已正常生成；如需在资源池看到它，请手动补录这条 IP",
+                      order_id=order.id, line_id=line.id)
+        write_log(db, "info", "transit" if endpoint is not None else "procurement",
+                  "line_created",
+                  f"订单 {order.order_no} 第 {index} 条线路已生成 #{line.id}"
+                  f"（{'中转入口' if endpoint is not None else '直连'} {node.server}:{node.port}）",
+                  detail=f"出口={static_ip} 到期={expires_at:%Y-%m-%d} 节点={node.id}",
+                  order_id=order.id, line_id=line.id)
     return created
+
+
+def _register_assets(db: Session, *, order: Order, record: Procurement, result, region: Region,
+                     city_name: str | None, product: Product) -> list:
+    """把刚买到的 IP 写进资源池台账，返回成功的台账对象（按上游返回顺序）。
+
+    台账是"看得见"的需求，交付是"能用"的需求，两者的失败不能互相拖累：
+    这里任何异常都只记日志、返回已入库的部分，调用方照常用上游账号交付。
+    """
+    from app.services.ip_pool_service import register_supplier_ip
+
+    ip_type = (product.resource_category or "").strip() or None
+    assets = []
+    for account in result.accounts:
+        try:
+            asset = register_supplier_ip(
+                db, ip=account.ip, port=account.port,
+                username=getattr(account, "username", None),
+                password=getattr(account, "password", None),
+                region_id=region.id, country_code=region.country_code,
+                city_name=city_name, supplier_id=record.supplier_id,
+                source_ref=result.order_number, procurement_id=record.id,
+                ip_type=ip_type, expires_at=getattr(account, "expires_at", None),
+                order=order,
+            )
+            if asset is not None:
+                assets.append(asset)
+        except Exception as exc:  # noqa: BLE001 - 台账失败不能影响已扣款的交付
+            logger.exception("IP 入池失败 order=%s ip=%s", order.id, account.ip)
+            write_log(db, "warning", "ip_pool", "asset_register_failed",
+                      f"订单 {order.order_no} 的 IP {account.ip} 未能写入资源池",
+                      detail=f"{type(exc).__name__}: {exc}"[:800], order_id=order.id)
+    db.commit()
+    if assets:
+        write_log(db, "info", "ip_pool", "assets_registered",
+                  f"订单 {order.order_no} 的 {len(assets)} 个 IP 已进入资源池",
+                  detail=f"上游单号={result.order_number} 地区={region.name} "
+                         f"城市={city_name or '-'} 分类={ip_type or '-'}",
+                  order_id=order.id)
+        db.commit()
+    return assets
 
 
 def auto_procure_order(db: Session, order: Order, *, trigger: str = "payment") -> Procurement | None:
@@ -346,6 +418,12 @@ def auto_procure_order(db: Session, order: Order, *, trigger: str = "payment") -
     # 只能去上游后台按 remark（订单号）捞。
     db.commit()
 
+    # 采购到的 IP 先入「IP 资源池」台账：客户买静态住宅和运营专线都走这里，
+    # 采购完就能在后台看到来源/地区/号段/谁在用。入库失败只记日志，不影响交付——
+    # 台账是可见性需求，不能因为台账写不进去就把已经买了的 IP 卡住。
+    _register_assets(db, order=order, record=record, result=result, region=region,
+                     city_name=request["city"], product=product)
+
     now = _utcnow()
     # 社媒/直播比静态住宅多一跳 VPS 中转：IP 买到了不等于能交付。
     # 中转没配好就停在 pending_transit —— 绝不能把裸 IP 当专线交给客户。
@@ -434,6 +512,12 @@ def deliver_pending_transit(db: Session, order: Order, *, actor=None) -> list[in
     if customer is None or product is None or region is None:
         raise ValueError("客户、产品或地区不可用")
 
+    write_log(db, "info", "transit", "retry_transit_start",
+              f"订单 {order.order_no} 开始补配中转"
+              f"{'（人工触发）' if actor else '（自动重试）'}",
+              detail=f"客户={customer.name} 地区={region.name} 数量={order.quantity}",
+              order_id=order.id, actor=actor)
+
     endpoints = retry_provision(db, order=order)
     # 出口账密已经在上次配置时加密留档，这里只要占位对象跑通交付循环
     placeholders = [SimpleNamespace(expires_at=None, ip="", host="", port=0) for _ in endpoints]
@@ -459,6 +543,11 @@ def deliver_pending_transit(db: Session, order: Order, *, actor=None) -> list[in
             record.line_id = created[0]
     write_audit(db, actor, "deliver", "order", order.id,
                 f"中转配置完成；线路={','.join(str(item) for item in created)}")
+    write_log(db, "info", "transit", "transit_delivered",
+              f"订单 {order.order_no} 中转交付完成，生成 {len(created)} 条线路",
+              detail=f"线路={','.join(str(item) for item in created) or '无'}；"
+                     f"上游单号={upstream_no}",
+              order_id=order.id)
     db.commit()
 
     notify_order_parties(

@@ -53,6 +53,7 @@ beforeEach(() => {
       id: 5, order_id: 42, order_no: 'ORD-TR-1', line_index: 1, vps_name: 'US-01',
       status: 'inbound_created', inbound_port: 52001, exit_ip: '1.2.3.4',
       remark: '美国-1.2.3.4', error_code: 'XUI_SAVE_TEMPLATE', error_message: '面板返回 500',
+      last_error_step: '重启 Xray', attempt_count: 2, next_retry_in_minutes: 25,
     }],
   })
   api.retryTransitOrder.mockResolvedValue({ data: { status: 'delivered', line_ids: [9] } })
@@ -258,6 +259,52 @@ describe('TransitPanelsView', () => {
     await flushPromises()
 
     expect(wrapper.text()).toContain('还没有录入任何中转面板')
+  })
+
+  it('待配中转显示卡在哪一步、还有多久自动重试', async () => {
+    const wrapper = mount(TransitPanelsView)
+    await flushPromises()
+
+    await button(wrapper, '待配中转').trigger('click')
+    await flushPromises()
+
+    expect(wrapper.text()).toContain('重启 Xray')
+    expect(wrapper.text()).toContain('已试 2 次')
+    expect(wrapper.text()).toContain('约 25 分钟后重试')
+  })
+
+  it('自动重试已放弃的单要提示转人工', async () => {
+    api.getTransitProvisions.mockResolvedValue({
+      data: [{
+        id: 6, order_id: 43, order_no: 'ORD-TR-2', line_index: 1, vps_name: 'US-01',
+        status: 'inbound_created', inbound_port: 52002, exit_ip: '5.6.7.8',
+        error_code: 'TRANSIT_RETRY_EXHAUSTED', error_message: '[重启 Xray] 重启失败',
+        last_error_step: '重启 Xray', attempt_count: 8, next_retry_in_minutes: 0,
+      }],
+    })
+    const wrapper = mount(TransitPanelsView)
+    await flushPromises()
+
+    await button(wrapper, '待配中转').trigger('click')
+    await flushPromises()
+
+    expect(wrapper.text()).toContain('自动重试已停止')
+    expect(wrapper.text()).toContain('已试 8 次')
+  })
+
+  it('顶部说明自动重试的频率与批量上限', async () => {
+    api.getTransitSummary.mockResolvedValue({
+      data: {
+        auto_procurement_enabled: true, panels: 1, enabled_panels: 1, pending_transit_orders: 2,
+        transit_retry: { enabled: true, interval_minutes: 15, batch_limit: 3, max_attempts: 8,
+          has_pending: true, has_exhausted: true },
+      },
+    })
+    const wrapper = mount(TransitPanelsView)
+    await flushPromises()
+
+    expect(wrapper.text()).toContain('每 15 分钟最多 3 单')
+    expect(wrapper.text()).toContain('已试满 8 次')
   })
 
   it('待配中转可以批量重试', async () => {

@@ -27,6 +27,7 @@ from __future__ import annotations
 import json
 import logging
 import uuid as uuid_lib
+from time import perf_counter
 from dataclasses import dataclass
 from types import SimpleNamespace
 from urllib.parse import quote
@@ -35,6 +36,7 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app.models import Order, Region, TransitProvision, TransitRoute, TransitVps
+from app.models.base import utcnow
 from app.services.log_service import write_log
 from app.services.reality_keys import (
     generate_reality_keypair,
@@ -56,6 +58,28 @@ from app.services.xui_client import (
 )
 
 logger = logging.getLogger(__name__)
+
+# 中转交付的步骤名。日志、失败原因、前端展示共用这一份，避免各处叫法不一致。
+STEP_ALLOCATE = "选机与分配端口"
+STEP_INBOUND = "建入站"
+STEP_OUTBOUND = "加 socks 出站"
+STEP_ROUTE = "绑路由"
+STEP_SAVE = "保存 Xray 模板"
+STEP_RESTART = "重启 Xray"
+STEP_LINK = "生成客户链接"
+STEP_DELIVER = "写客户线路"
+
+
+def _step_log(db: Session, level: str, action: str, message: str, *,
+              detail: str | None = None, order=None, line_id: int | None = None,
+              vps_id: int | None = None, actor=None) -> None:
+    """每个中转步骤一条日志。失败也不抛出——记日志绝不影响扣过钱的流程。"""
+    from app.services.log_service import write_log
+
+    write_log(
+        db, level, "transit", action, message, detail=detail,
+        order_id=getattr(order, "id", None), line_id=line_id, vps_id=vps_id, actor=actor,
+    )
 
 # 需要中转的产品线。静态住宅不在此列（直出）。
 TRANSIT_CATEGORIES = {"social_media", "live_stream_mobile", "live_stream_pc"}
@@ -396,8 +420,13 @@ def _provision_one(
     region_name: str,
     client: XuiClient,
 ) -> TransitEndpoint:
-    """一条线路的中转：入站 → 出站 → 路由 → 重启 → 链接。已完成的步骤不重复做。"""
-    exit_ip = (getattr(account, "ip", None) or getattr(account, "host", None) or "").strip()
+    """一条线路的中转：入站 → 出站 → 路由 → 重启 → 链接。已完成的步骤不重复做。
+
+    每个步骤都写一条系统日志（category=transit），失败时记 ``last_error_step``，
+    这样「待配中转」页面不翻日志也能看到卡在建入站还是重启。
+    """
+    started = perf_counter()
+    exit_ip = (getattr(account, "ip", None) or getattr(account, "host") or "").strip()
     exit_port = getattr(account, "port", None)
     exit_user = getattr(account, "username", None)
     exit_pass = getattr(account, "password", None)
@@ -408,44 +437,89 @@ def _provision_one(
         port=exit_port, username=exit_user, password=exit_pass,
     )
     db.flush()
+    provision.attempt_count = (provision.attempt_count or 0) + 1
+    provision.last_attempt_at = utcnow()
+
+    def fail(step: str, exc: Exception, code: str) -> TransitProvisionError:
+        """统一收尾：记步骤、记日志、把错误码原样带出去。"""
+        provision.last_error_step = step
+        provision.error_code = code
+        provision.error_message = f"[{step}] {str(exc)[:460]}"
+        _step_log(db, "error", "transit_step_failed",
+                  f"订单 {order.order_no} 第 {index} 条线路「{step}」失败：{code}",
+                  detail=f"面板={vps.name} 端口={provision.inbound_port or '-'}\n"
+                         f"出口={exit_ip}:{exit_port}\n{type(exc).__name__}: {exc}"[:1500],
+                  order=order, vps_id=vps.id)
+        db.flush()
+        return TransitProvisionError(f"{step}失败：{exc}", code=code)
 
     # 1) 入站：已经有 inbound_id 就先确认面板上还在，避免重复建
-    existing = client.get_inbound(provision.inbound_id) if provision.inbound_id else None
+    try:
+        existing = client.get_inbound(provision.inbound_id) if provision.inbound_id else None
+    except XuiError as exc:
+        raise fail(STEP_INBOUND, exc, exc.code) from exc
     if existing:
         inbound_id = provision.inbound_id
         port = provision.inbound_port or int(existing.get("port") or 0)
         clients = loads_field(existing.get("settings")).get("clients") or []
         client_id = provision.uuid or (str(clients[0].get("id")) if clients else str(uuid_lib.uuid4()))
-        # 从面板读回这条入站自己的密钥，重试出来的链接与首次交付必须一字不差
+        # 从面板读回这条入站自己的密钥，重试生成的链接与首次交付必须一字不差
         material = _inbound_key_material(existing, vps)
+        _step_log(db, "info", "transit_inbound_reused",
+                  f"订单 {order.order_no} 第 {index} 条复用已有入站 {vps.name}#{inbound_id}",
+                  detail=f"端口={port}；重试不重建入站", order=order, vps_id=vps.id)
     else:
-        port = provision.inbound_port or allocate_port(vps, client.used_ports())
+        try:
+            port = provision.inbound_port or allocate_port(vps, client.used_ports())
+        except TransitNotConfigured as exc:
+            raise fail(STEP_ALLOCATE, exc, "PORT_EXHAUSTED") from exc
         client_id = provision.uuid or str(uuid_lib.uuid4())
         material = _new_key_material(vps)
-        created = client.add_inbound(build_inbound_payload(
-            vps, remark=remark, port=port, client_id=client_id,
-            email=f"{order.order_no}-{index}",
-            private_key=material["private_key"], public_key=material["public_key"],
-            short_id=material["short_id"],
-        ))
+        _step_log(db, "info", "transit_port_allocated",
+                  f"订单 {order.order_no} 第 {index} 条分配端口 {vps.name}:{port}",
+                  detail=f"机器={vps.name} 端口段={vps.port_start}-{vps.port_end} 出口={exit_ip}",
+                  order=order, vps_id=vps.id)
+        try:
+            created = client.add_inbound(build_inbound_payload(
+                vps, remark=remark, port=port, client_id=client_id,
+                email=f"{order.order_no}-{index}",
+                private_key=material["private_key"], public_key=material["public_key"],
+                short_id=material["short_id"],
+            ))
+        except XuiError as exc:
+            raise fail(STEP_INBOUND, exc, exc.code) from exc
         inbound_id = created.get("id") if isinstance(created, dict) else None
         if inbound_id is None:
             # 面板没回 id 时按端口反查，仍拿不到就失败（不能留一条对不上的记录）
-            match = next((item for item in client.list_inbounds() if int(item.get("port") or 0) == port), None)
+            try:
+                match = next((item for item in client.list_inbounds()
+                              if int(item.get("port") or 0) == port), None)
+            except XuiError as exc:
+                raise fail(STEP_INBOUND, exc, exc.code) from exc
             inbound_id = match.get("id") if match else None
         if inbound_id is None:
-            raise TransitProvisionError(f"入站已提交但面板查不到端口 {port} 的记录", code="XUI_INBOUND_MISSING")
+            raise fail(STEP_INBOUND,
+                       RuntimeError(f"入站已提交但面板查不到端口 {port} 的记录"),
+                       "XUI_INBOUND_MISSING")
         provision.inbound_id = int(inbound_id)
         provision.inbound_port = port
         provision.uuid = client_id
         provision.exit_ip = exit_ip
         provision.remark = remark
         provision.status = "inbound_created"
+        provision.last_error_step = None
         db.flush()
+        _step_log(db, "info", "transit_inbound_created",
+                  f"订单 {order.order_no} 第 {index} 条已建入站 {vps.name}#{inbound_id}:{port}",
+                  detail=f"remark={remark} 出口={exit_ip}:{exit_port}",
+                  order=order, vps_id=vps.id)
 
     # 2) 出站 + 路由：模板全量覆盖写，读改写必须在同一把锁里
     outbound_tag = provision.outbound_tag or f"socks-{order.order_no}-{index}"
-    config = client.get_xray_template()
+    try:
+        config = client.get_xray_template()
+    except XuiError as exc:
+        raise fail(STEP_OUTBOUND, exc, exc.code) from exc
     outbounds = config.setdefault("outbounds", [])
     routing = config.setdefault("routing", {})
     rules = routing.setdefault("rules", [])
@@ -456,6 +530,10 @@ def _provision_one(
             outbound_tag, host=exit_ip, port=int(exit_port or 0),
             username=exit_user, password=exit_pass,
         ))
+        _step_log(db, "info", "transit_outbound_added",
+                  f"订单 {order.order_no} 第 {index} 条加入 socks 出站 {outbound_tag}",
+                  detail=f"指向住宅出口 {exit_ip}:{exit_port}（返回 {len(outbounds)} 个出站）",
+                  order=order, vps_id=vps.id)
     inbound_tag = f"inbound-{port}"
     has_rule = any(
         inbound_tag in (rule.get("inboundTag") or []) or rule.get("outboundTag") == outbound_tag
@@ -470,20 +548,34 @@ def _provision_one(
                 insert_at = pos + 1
                 break
         rules.insert(insert_at, build_route_rule(port, outbound_tag))
+        _step_log(db, "info", "transit_route_added",
+                  f"订单 {order.order_no} 第 {index} 条绑定路由 {inbound_tag} → {outbound_tag}",
+                  detail=f"插入位置={insert_at}，共 {len(rules)} 条路由规则",
+                  order=order, vps_id=vps.id)
 
     if not (has_outbound and has_rule):
         try:
             client.save_xray_template(config)
+        except XuiError as exc:
+            provision.status = "inbound_created"
+            raise fail(STEP_SAVE, exc, exc.code) from exc
+        _step_log(db, "info", "transit_template_saved",
+                  f"订单 {order.order_no} 第 {index} 条已保存 Xray 模板（{vps.name}）",
+                  detail=f"出站={len(outbounds)} 路由={len(rules)}；注意：同机其他客户会瞬断 1-3 秒",
+                  order=order, vps_id=vps.id)
+        try:
             client.restart_xray()
         except XuiError as exc:
             provision.status = "inbound_created"
-            provision.error_code = exc.code
-            provision.error_message = str(exc)[:500]
-            write_log(db, "error", "transit", "transit_save_template_failed",
-                      f"面板 {vps.name} 保存出站/路由失败：{exc.code}",
-                      detail=str(exc)[:800], order_id=order.id, vps_id=vps.id)
-            db.flush()
-            raise TransitProvisionError(f"入站已建，但出站/路由保存失败：{exc}", code=exc.code) from exc
+            raise fail(STEP_RESTART, exc, exc.code) from exc
+        _step_log(db, "info", "transit_restart_ok",
+                  f"订单 {order.order_no} 第 {index} 条已重启 Xray（{vps.name}）",
+                  order=order, vps_id=vps.id)
+    else:
+        _step_log(db, "info", "transit_template_unchanged",
+                  f"订单 {order.order_no} 第 {index} 条出站与路由都已存在，跳过保存与重启",
+                  detail=f"出站={outbound_tag} 入站={inbound_tag}",
+                  order=order, vps_id=vps.id)
 
     link = build_client_link(
         connect_host=vps.connect_host, client_id=client_id, port=port,
@@ -497,7 +589,13 @@ def _provision_one(
     provision.status = "configured"
     provision.error_code = None
     provision.error_message = None
+    provision.last_error_step = None
     db.flush()
+    _step_log(db, "info", "transit_configured",
+              f"订单 {order.order_no} 第 {index} 条中转已配置（{vps.name}:{port}）",
+              detail=f"入口={vps.connect_host}:{port} 出口={exit_ip}；"
+                     f"耗时 {perf_counter() - started:.1f}s，第 {provision.attempt_count} 次尝试",
+              order=order, vps_id=vps.id)
 
     return TransitEndpoint(
         server=vps.connect_host,
