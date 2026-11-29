@@ -12,6 +12,10 @@ from app.models.base import Base, TimestampMixin
 
 class User(TimestampMixin, Base):
     __tablename__ = "users"
+    # 后台「销售管理」默认按待审过滤（role + is_active），复合索引让这一步不必全表扫。
+    # 这一行必须和 0043 迁移里的 create_index 成对存在：只在迁移里建索引，
+    # 空库 `alembic check` 会报 "New upgrade operations detected: remove_index"。
+    __table_args__ = (Index("ix_users_role_is_active", "role", "is_active"),)
     username: Mapped[str] = mapped_column(String(80), unique=True, index=True)
     password_hash: Mapped[str] = mapped_column(String(255))
     role: Mapped[str] = mapped_column(String(30), index=True)
