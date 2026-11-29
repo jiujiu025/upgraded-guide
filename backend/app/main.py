@@ -24,6 +24,7 @@ from app.api.impersonation_routes import auth_router as impersonation_auth_route
 from app.api.log_routes import router as log_router
 from app.api.impersonation_routes import router as impersonation_router
 from app.api.transit_admin_routes import router as transit_admin_router
+from app.api.ip_pool_routes import router as ip_pool_router
 from app.api.transit_backup_routes import router as transit_backup_router
 from app.core.config import get_settings
 from app.core.logging_config import configure_logging
@@ -81,6 +82,7 @@ app.include_router(audit_router, prefix="/api")
 app.include_router(procurement_router, prefix="/api")
 # 中转机池：3x-ui 面板、国家映射、待配中转与重试
 app.include_router(transit_admin_router, prefix="/api")
+app.include_router(ip_pool_router, prefix="/api")
 # 面板备份与迁移：备份文件落服务器本地，恢复时端口/密钥不变，换机器只改 DNS
 app.include_router(transit_backup_router, prefix="/api")
 # 管理员线路健康：所有客户线路 + 面板入站，可筛选与批量检测

@@ -4,6 +4,7 @@ import WorkspaceView from '../views/WorkspaceView.vue'
 import HealthView from '../views/HealthView.vue'
 import InboxView from '../views/InboxView.vue'
 import SupplierPoolView from '../views/SupplierPoolView.vue'
+import IpPoolView from '../views/IpPoolView.vue'
 import OrderCenterView from '../views/OrderCenterView.vue'
 import FinanceView from '../views/FinanceView.vue'
 import WalletView from '../views/WalletView.vue'
@@ -19,6 +20,7 @@ import NotificationChannelsView from '../views/NotificationChannelsView.vue'
 import AdminLayout from '../layouts/AdminLayout.vue'
 import ChangePasswordView from '../views/ChangePasswordView.vue'
 import PasswordRecoveryView from '../views/PasswordRecoveryView.vue'
+import SalesApplyPanel from '../components/SalesApplyPanel.vue'
 import { ensureSession, currentSessionUser } from '../api'
 import { activePortal, loginPathForPortal, passwordPathForPortal, portalForPath, portalForRole } from '../api/session'
 
@@ -31,6 +33,8 @@ const routes = [
   ...marketingRoutes,
   { path: '/admin/login', component: AppView, meta: { section: 'admin-login', standalone: true, loginPortal: 'admin' } },
   { path: '/sales/login', component: AppView, meta: { section: 'sales-login', standalone: true, loginPortal: 'sales' } },
+  // 销售自助注册：待审账号登不进去，所以这页不需要登录态，也不能被守卫当成工作台。
+  { path: '/sales/register', component: SalesApplyPanel, meta: { standalone: true, loginPortal: 'sales' } },
   { path: '/change-password', component: ChangePasswordView, meta: { auth: true, workspace: 'client' } },
   { path: '/recover-password', component: PasswordRecoveryView },
   workspaceRoute('/client', 'client', 'dashboard'),
@@ -76,6 +80,7 @@ const routes = [
       { path: 'notifications', component: NotificationChannelsView, meta: { page: 'admin-notification-channels' } },
       { path: 'inbox', component: InboxView, meta: { page: 'admin-inbox' } },
       { path: 'resource-pool', component: SupplierPoolView, meta: { page: 'admin-resource-pool' } },
+      { path: 'ip-pool', component: IpPoolView, meta: { page: 'admin-ip-pool' } },
       { path: 'transit-panels', component: TransitPanelsView, meta: { page: 'admin-transit-panels' } },
       { path: 'procurements', component: ProcurementRecordsView, meta: { page: 'admin-procurements' } },
       { path: 'logs', component: SystemLogsView, meta: { page: 'admin-logs' } },
@@ -95,6 +100,11 @@ const router = createRouter({ history: createWebHistory(), routes, scrollBehavio
 router.beforeEach(async (to) => {
   const portal = portalForPath(to.path)
   const isLogin = to.meta.loginPortal || ['/login', '/register'].includes(to.path)
+  // 销售自助注册页是"未登录才能看"的页面：带着有效销售会话进来直接送回工作台，
+  // 不能走下面 isLogin 那条"登录后重定向"的分支（它的跳转目标对 standalone 不成立）。
+  if (to.path === '/sales/register') {
+    return currentSessionUser('sales') ? '/sales' : true
+  }
   if (!to.meta.auth && !isLogin) return true
 
   let user = currentSessionUser(portal)
@@ -107,8 +117,8 @@ router.beforeEach(async (to) => {
   }
   const passwordPath = passwordPathForPortal(portal)
   if (user.must_change_password && to.path !== passwordPath) return passwordPath
-  if (isLogin) return portal === 'customer' ? '/client' : `/${portal}`
   if (to.path.startsWith('/admin/sales-management') && user.role !== 'super_admin') return '/admin'
+  if (isLogin) return portal === 'customer' ? '/client' : `/${portal}`
   return true
 })
 

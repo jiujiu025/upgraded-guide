@@ -1,5 +1,5 @@
 import {
-  Activity, Bell, Box, CircleDollarSign, Database, MessageSquare, PackageSearch, ReceiptText, Server, Tags,
+  Activity, Bell, Box, CircleDollarSign, Database, Globe, MessageSquare, PackageSearch, ReceiptText, Server, Tags,
   ScrollText, ShieldCheck, Terminal, Timer, UserCog, Users,
 } from 'lucide-vue-next'
 
@@ -16,7 +16,8 @@ export function getAdminNavigation(role) {
     ['系统日志', '/admin/logs', Terminal],
     ['通知渠道', '/admin/notifications', Bell],
     ['全量会话', '/admin/inbox', MessageSquare],
-    ['资源池', '/admin/resource-pool', Database],
+    ['IP 资源池', '/admin/ip-pool', Globe],
+    ['上游资源池', '/admin/resource-pool', Database],
     ['中转面板', '/admin/transit-panels', Server],
     ['采购记录', '/admin/procurements', ReceiptText],
     ['安全中心', '/admin/security', ShieldCheck],

@@ -7,6 +7,7 @@ from app.models.entities import (
     NotificationChannel, NotificationChannelBinding, NotificationDelivery,
     CatalogListing, CatalogCityOption, Procurement, RuntimeSetting,
     TransitVps, TransitRoute, TransitProvision, ImpersonationSession, SystemLog, TransitBackup,
+    IpAsset, IpForward,
 )
 
 __all__ = [
@@ -19,4 +20,5 @@ __all__ = [
     "NotificationChannel", "NotificationChannelBinding", "NotificationDelivery", "CatalogListing", "Procurement", "RuntimeSetting",
     "CatalogCityOption",
     "TransitVps", "TransitRoute", "TransitProvision", "ImpersonationSession", "SystemLog", "TransitBackup",
+    "IpAsset", "IpForward",
 ]

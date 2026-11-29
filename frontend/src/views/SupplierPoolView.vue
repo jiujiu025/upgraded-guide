@@ -686,7 +686,7 @@ onMounted(load)
     <div class="workspace-main">
       <header class="workspace-header supplier-header">
         <button class="workspace-menu" aria-label="打开导航" @click="mobileNav = true"><Menu :size="21" /></button>
-        <div><h1>资源池管理</h1><p>供应商只读目录、成本快照与内部来源映射</p></div>
+        <div><h1>上游资源池</h1><p>供应商只读目录、成本快照与内部来源映射</p></div>
         <span v-if="overview" class="procurement-lock" :data-on="poolOverview.purchase_enabled">
           <ShieldCheck v-if="poolOverview.purchase_enabled" :size="14" />
           <ShieldOff v-else :size="14" />

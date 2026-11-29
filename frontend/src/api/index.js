@@ -211,6 +211,11 @@ export const renewSalesLine = (id, payload) => client.post(`/sales/lines/${id}/r
 export const getSalesExpiringLines = () => client.get('/sales/expiring-lines')
 export const getSalesHealthImpacts = () => client.get('/sales/health-impacts')
 export const getInviteCodeCheck = (code) => client.get(`/public/invite-codes/${encodeURIComponent(code)}`)
+// 销售自助注册：申请只建待审账号，不返回会话（后端故意不给 token）。
+export const getSalesRegistrationStatus = () => client.get('/public/sales-registration')
+export const registerSales = (payload) => client.post('/public/register-sales', payload)
+export const getAdminSalesApplications = (params = {}) => client.get('/admin/sales-applications', { params })
+export const reviewAdminSalesApplication = (id, payload) => client.post(`/admin/sales-applications/${id}/review`, payload)
 export const getSalesInviteCodes = () => client.get('/sales/invite-codes')
 export const createSalesInviteCode = (payload) => client.post('/sales/invite-codes', payload)
 export const disableSalesInviteCode = (id) => client.post(`/sales/invite-codes/${id}/disable`)
@@ -375,4 +380,18 @@ export const getTransitProvisions = (params = {}) => client.get('/admin/transit/
 export const retryTransitOrder = (orderId) => client.post(`/admin/orders/${orderId}/retry-transit`)
 export const retryAllTransit = (limit = 5) =>
   client.post('/admin/transit/provisions/retry-all', null, { params: { limit } })
+
+// ---- IP 资源池：台账、转发、手动录入 ----
+export const getIpPoolSummary = () => client.get('/admin/ip-pool/summary')
+export const getIpPoolFacets = () => client.get('/admin/ip-pool/facets')
+export const getIpAssets = (params = {}) => client.get('/admin/ip-pool/assets', { params })
+export const createManualIp = (payload) => client.post('/admin/ip-pool/assets/manual', payload)
+export const bulkCreateIps = (payload) => client.post('/admin/ip-pool/assets/bulk', payload)
+export const disableIpAsset = (id) => client.post(`/admin/ip-pool/assets/${id}/disable`)
+export const enableIpAsset = (id) => client.post(`/admin/ip-pool/assets/${id}/enable`)
+export const assignIpAsset = (id, payload) => client.post(`/admin/ip-pool/assets/${id}/assign`, payload)
+export const releaseIpAsset = (id) => client.post(`/admin/ip-pool/assets/${id}/release`)
+export const getIpForwards = (params = {}) => client.get('/admin/ip-pool/forwards', { params })
+export const forwardIpAssets = (payload) => client.post('/admin/ip-pool/forwards', payload)
+export const retryIpForward = (id) => client.post(`/admin/ip-pool/forwards/${id}/retry`)
 export default client
