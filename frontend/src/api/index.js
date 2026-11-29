@@ -227,6 +227,10 @@ export const updateAdminNotificationChannel = (id, payload) => client.patch(`/ad
 export const testAdminNotificationChannel = (id, payload) => client.post(`/admin/notification-channels/${id}/test`, payload)
 export const getAdminChannelBindings = (channelId) => client.get(`/admin/notification-channels/${channelId}/bindings`)
 export const createAdminChannelBinding = (channelId, payload) => client.post(`/admin/notification-channels/${channelId}/bindings`, payload)
+// 绑定时的用户搜索（只要 id/用户名/姓名，不带业务统计）。
+export const searchAdminBindingCandidates = (keyword) => client.get('/admin/notification-channels/binding-candidates', { params: { keyword } })
+// Telegram 专用：让 bot 拉一次消息，返回最近发过消息的会话（含 chat_id）。
+export const syncAdminTelegramChannel = (channelId) => client.post(`/admin/notification-channels/${channelId}/sync-telegram`)
 export const deleteAdminChannelBinding = (channelId, bindingId) => client.delete(`/admin/notification-channels/${channelId}/bindings/${bindingId}`)
 export const getAdminNotificationDeliveries = (params = {}) => client.get('/admin/notification-deliveries', { params })
 export const getMyNotificationChannels = () => client.get('/notifications/channels/me')
@@ -394,4 +398,6 @@ export const releaseIpAsset = (id) => client.post(`/admin/ip-pool/assets/${id}/r
 export const getIpForwards = (params = {}) => client.get('/admin/ip-pool/forwards', { params })
 export const forwardIpAssets = (payload) => client.post('/admin/ip-pool/forwards', payload)
 export const retryIpForward = (id) => client.post(`/admin/ip-pool/forwards/${id}/retry`)
+export const suspendAdminLine = (id, payload) => client.post(`/admin/lines/${id}/suspend`, payload)
+export const resumeAdminLine = (id, payload = {}) => client.post(`/admin/lines/${id}/resume`, payload)
 export default client

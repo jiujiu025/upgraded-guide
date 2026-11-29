@@ -8,7 +8,7 @@ import json
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, ConfigDict, Field
-from sqlalchemy import select
+from sqlalchemy import or_, select
 from sqlalchemy.orm import Session
 
 from app.db import get_db
@@ -17,7 +17,8 @@ from app.models import NotificationChannel, NotificationChannelBinding, Notifica
 from app.models.base import utcnow
 from app.services.audit_service import write_audit
 from app.services.notification_channel_service import (
-    CHANNEL_TYPES, channel_encryption_ready, encrypt_channel_config, send_to_channel,
+    CHANNEL_TYPES, channel_encryption_ready, encrypt_channel_config, poll_telegram_chats,
+    recent_telegram_chats, send_to_channel,
 )
 
 router = APIRouter(tags=["通知渠道"])
@@ -52,6 +53,15 @@ class ChannelTestIn(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     target: str = Field(min_length=1, max_length=120)
+
+
+class BindingCandidateOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    username: str
+    display_name: str
+    role: str
 
 
 class ChannelOut(BaseModel):
@@ -103,6 +113,9 @@ def _validate_channel_config(channel_type: str, config: dict) -> None:
     elif channel_type == "wecom_webhook":
         if not config.get("webhook_url"):
             raise HTTPException(status_code=422, detail="企微群机器人必须填写 webhook_url")
+    elif channel_type == "telegram_bot":
+        if not config.get("bot_token"):
+            raise HTTPException(status_code=422, detail="Telegram 渠道必须填写 bot_token")
 
 
 def _ensure_encryption_ready() -> None:
@@ -196,6 +209,68 @@ def test_channel(channel_id: int, payload: ChannelTestIn, db: Session = Depends(
     write_audit(db, actor, "test", "notification_channel", channel.id, f"目标={payload.target}")
     db.commit()
     return {"ok": True}
+
+
+@router.get("/admin/notification-channels/binding-candidates", response_model=list[BindingCandidateOut])
+def binding_candidates(
+    keyword: str = Query(default="", max_length=60),
+    limit: int = Query(default=20, ge=1, le=50),
+    db: Session = Depends(get_db),
+    _: User = Depends(require_roles("super_admin")),
+):
+    """绑定时的用户搜索：只返回 id/用户名/姓名/角色，不带统计。
+
+    不复用 /admin/sales-users：那边要算客户数和登录时间，绑定场景只要选人。
+    空关键字返回最近的启用用户，方便直接点选。
+    """
+    query = select(User).where(User.is_active.is_(True))
+    text = keyword.strip()
+    if text:
+        pattern = f"%{text}%"
+        conditions = [User.username.ilike(pattern), User.display_name.ilike(pattern)]
+        if text.isdigit():
+            conditions.append(User.id == int(text))
+        query = query.where(or_(*conditions))
+    rows = db.scalars(query.order_by(User.role, User.username).limit(limit)).all()
+    return [BindingCandidateOut(id=u.id, username=u.username, display_name=u.display_name, role=u.role)
+            for u in rows]
+
+
+@router.post("/admin/notification-channels/{channel_id}/sync-telegram")
+def sync_telegram(channel_id: int, db: Session = Depends(get_db),
+                  actor: User = Depends(require_roles("super_admin"))):
+    """立刻拉一次该 bot 的消息，返回最近会话列表（等价于手动触发绑定助手任务）。
+
+    管理员让同事对 bot 发完 /start 后点一下"立即获取"，不用等定时任务那 1 分钟。
+    """
+    channel = db.get(NotificationChannel, channel_id)
+    if not channel:
+        raise HTTPException(status_code=404, detail="通知渠道不存在")
+    if channel.channel_type != "telegram_bot":
+        raise HTTPException(status_code=422, detail="仅 Telegram 渠道支持同步")
+    try:
+        result = poll_telegram_chats(channel)
+    except Exception as exc:  # noqa: BLE001 - 把真实错误带给管理员
+        raise HTTPException(status_code=502, detail=f"同步失败：{exc}") from exc
+    write_audit(db, actor, "sync", "notification_channel", channel.id, f"处理 {result['handled']} 条")
+    db.commit()
+    return {"ok": True, **result, "chats": recent_telegram_chats(channel.id)}
+
+
+@router.get("/admin/notification-channels/{channel_id}/telegram-chats")
+def list_telegram_chats(channel_id: int, db: Session = Depends(get_db),
+                        _: User = Depends(require_roles("super_admin"))):
+    """最近 1 小时向该 bot 发过消息的会话，供绑定页一键选取。
+
+    缓存为空（没配 Redis 或还没人发过消息）时返回空列表——此时让人对 bot 发
+    一句 /start，bot 会把自己的 chat_id 回给他，再点"立即获取"。
+    """
+    channel = db.get(NotificationChannel, channel_id)
+    if not channel:
+        raise HTTPException(status_code=404, detail="通知渠道不存在")
+    if channel.channel_type != "telegram_bot":
+        raise HTTPException(status_code=422, detail="仅 Telegram 渠道支持会话列表")
+    return {"chats": recent_telegram_chats(channel.id)}
 
 
 @router.get("/admin/notification-channels/{channel_id}/bindings", response_model=list[ChannelBindingOut])

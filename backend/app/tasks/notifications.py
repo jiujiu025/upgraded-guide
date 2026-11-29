@@ -1,11 +1,33 @@
 """通知分发任务：把窗口内未投递的站内信推到已配置的渠道。"""
 
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from app.models import NotificationChannel
 from app.services.notification_channel_service import (
-    DEGRADE_THRESHOLD, DISPATCH_MARKER, _degraded_channel_ids, dispatch_pending_notifications,
+    DEGRADE_THRESHOLD, DISPATCH_MARKER, ChannelError, ChannelConfigError,
+    _degraded_channel_ids, dispatch_pending_notifications, poll_telegram_chats,
 )
 from app.tasks.notify import notify_admins
+
+
+def telegram_bind_helper(db: Session, now) -> dict:
+    """轮询 Telegram 机器人，回 /start 与 /id 的 chat_id，并缓存最近会话。
+
+    只服务"用户自己取 chat_id"这一步，不走投递流水。单渠道失败不影响其他渠道，
+    也不发告警——它是辅助功能，坏了有人来问自然会看日志。
+    """
+    channels = db.scalars(select(NotificationChannel).where(
+        NotificationChannel.channel_type == "telegram_bot",
+        NotificationChannel.is_enabled.is_(True),
+    )).all()
+    handled = failed = 0
+    for channel in channels:
+        try:
+            handled += poll_telegram_chats(channel)["handled"]
+        except (ChannelError, ChannelConfigError):
+            failed += 1
+    return {"channels": len(channels), "handled": handled, "failed": failed}
 
 
 def notification_dispatch(db: Session, now) -> dict:

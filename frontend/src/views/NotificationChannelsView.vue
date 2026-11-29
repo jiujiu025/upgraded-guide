@@ -6,7 +6,7 @@ import { Bell, Plus, RefreshCw, Send, Trash2 } from 'lucide-vue-next'
 import {
   createAdminNotificationChannel, deleteAdminChannelBinding, getAdminChannelBindings,
   getAdminNotificationChannels, testAdminNotificationChannel, updateAdminNotificationChannel,
-  createAdminChannelBinding, getAdminNotificationDeliveries,
+  createAdminChannelBinding, getAdminNotificationDeliveries, syncAdminTelegramChannel, searchAdminBindingCandidates,
 } from '../api'
 
 const channels = ref([])
@@ -18,9 +18,14 @@ const notice = ref('')
 const selectedId = ref(null)
 const bindings = ref([])
 const bindingForm = reactive({ user_id: '', target: '' })
-const createForm = reactive({ channel_type: 'wecom_webhook', name: '', webhook_url: '', corpid: '', agent_id: '', secret: '' })
+const createForm = reactive({ channel_type: 'wecom_webhook', name: '', webhook_url: '', corpid: '', agent_id: '', secret: '', bot_token: '' })
 const appConfigTemplate = { corpid: '', agent_id: '', secret: '' }
 const showCreate = ref(false)
+const tgChats = ref([])
+const candidates = ref([])
+const candidateKeyword = ref('')
+const candidateOpen = ref(false)
+let candidateTimer = 0
 
 const selected = computed(() => channels.value.find((item) => item.id === selectedId.value) || null)
 
@@ -64,15 +69,21 @@ function selectChannel(id) {
   selectedId.value = id
   bindingForm.user_id = ''
   bindingForm.target = ''
+  tgChats.value = []
   loadBindings()
 }
 
 async function createChannel() {
   if (busy.value) return
   if (!createForm.name.trim()) { error.value = '请填写渠道名称'; return }
-  const config = createForm.channel_type === 'wecom_app'
-    ? { corpid: createForm.corpid.trim(), agent_id: createForm.agent_id.trim(), secret: createForm.secret.trim() }
-    : { webhook_url: createForm.webhook_url.trim() }
+  let config
+  if (createForm.channel_type === 'wecom_app') {
+    config = { corpid: createForm.corpid.trim(), agent_id: createForm.agent_id.trim(), secret: createForm.secret.trim() }
+  } else if (createForm.channel_type === 'telegram_bot') {
+    config = { bot_token: createForm.bot_token.trim() }
+  } else {
+    config = { webhook_url: createForm.webhook_url.trim() }
+  }
   busy.value = true
   error.value = ''
   try {
@@ -82,7 +93,7 @@ async function createChannel() {
       config,
     })
     showCreate.value = false
-    Object.assign(createForm, { channel_type: 'wecom_webhook', name: '', webhook_url: '', corpid: '', agent_id: '', secret: '' })
+    Object.assign(createForm, { channel_type: 'wecom_webhook', name: '', webhook_url: '', corpid: '', agent_id: '', secret: '', bot_token: '' })
     await load()
     selectedId.value = data.id
     showNotice(`渠道「${data.name}」已创建`)
@@ -110,7 +121,9 @@ async function toggleChannel(channel) {
 
 async function testChannel(channel) {
   if (busy.value) return
-  const target = channel.needs_binding ? window.prompt('发给哪个目标？（企微 userid）') : 'group'
+  const target = channel.needs_binding
+    ? window.prompt(channel.channel_type === 'telegram_bot' ? '发给哪个 chat_id？' : '发给哪个目标？（企微 userid）')
+    : 'group'
   if (!target) return
   busy.value = true
   error.value = ''
@@ -122,6 +135,49 @@ async function testChannel(channel) {
   } finally {
     busy.value = false
   }
+}
+
+async function syncTelegram() {
+  if (busy.value || !selected.value) return
+  busy.value = true
+  error.value = ''
+  try {
+    const { data } = await syncAdminTelegramChannel(selected.value.id)
+    tgChats.value = data.chats || []
+    showNotice(data.chats?.length
+      ? `拉到 ${data.chats.length} 个会话，点一下即可填入 chat_id`
+      : '还没有人给 bot 发过消息。让对方在 TG 里对 bot 发一句 /start，再点一次「立即获取」。')
+  } catch (requestError) {
+    error.value = requestError.userMessage || requestError.message || '同步失败'
+  } finally {
+    busy.value = false
+  }
+}
+
+function pickChat(chat) {
+  bindingForm.target = chat.chat_id
+  if (chat.title && chat.title !== 'private') showNotice(`已填入 ${chat.title} 的 chat_id`)
+}
+
+async function searchCandidates() {
+  try {
+    candidates.value = (await searchAdminBindingCandidates(candidateKeyword.value)).data
+    candidateOpen.value = true
+  } catch {
+    candidates.value = []
+  }
+}
+
+// 输入即搜但防抖 250ms：用户量就几十个，本地直查也不会卡，防抖只是为了少发请求。
+function scheduleCandidateSearch() {
+  window.clearTimeout(candidateTimer)
+  candidateTimer = window.setTimeout(searchCandidates, 250)
+}
+
+function pickCandidate(user) {
+  bindingForm.user_id = String(user.id)
+  candidateKeyword.value = `${user.display_name}（${user.username}）`
+  candidateOpen.value = false
 }
 
 async function addBinding() {
@@ -186,11 +242,16 @@ onMounted(load)
           <select v-model="createForm.channel_type">
             <option value="wecom_webhook">企业微信群机器人（推群，无需绑定）</option>
             <option value="wecom_app">企业微信应用消息（推个人，需绑定 userid）</option>
+            <option value="telegram_bot">Telegram 机器人（推个人，需绑定 chat_id）</option>
           </select>
         </label>
         <label>渠道名称<input v-model="createForm.name" maxlength="60" placeholder="如：运维告警群" /></label>
         <template v-if="createForm.channel_type === 'wecom_webhook'">
           <label class="wide">群机器人 Webhook 地址<input v-model="createForm.webhook_url" placeholder="https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=..." /></label>
+        </template>
+        <template v-else-if="createForm.channel_type === 'telegram_bot'">
+          <label class="wide">Bot Token<input v-model="createForm.bot_token" type="password" placeholder="向 @BotFather 发 /newbot 获取，形如 123456789:AAH..." /></label>
+          <p class="create-hint wide">落库加密、永不回显。建好后需让收通知的人先私聊该 bot 发一句 /start，再把 chat_id 填进绑定。</p>
         </template>
         <template v-else>
           <label>企业 ID（corpid）<input v-model="createForm.corpid" placeholder="ww 开头" /></label>
@@ -229,17 +290,37 @@ onMounted(load)
 
         <div v-if="selected.needs_binding" class="binding-block">
           <h3>推送绑定</h3>
-          <p class="binding-hint">绑定系统账号与企微 userid（通常同名）。销售收到的是自己客户相关的通知。</p>
+          <p class="binding-hint">绑定系统账号与{{ selected.channel_type === 'telegram_bot' ? 'TG chat_id（用户先私聊 bot 发 /start，再用 getUpdates 取 chat.id）' : '企微 userid（通常同名）' }}。销售收到的是自己客户相关的通知。</p>
           <div v-if="!bindings.length" class="channel-empty small">还没有绑定，通知不会推给任何人。</div>
           <div v-for="binding in bindings" :key="binding.id" class="binding-row">
             <span><b>{{ binding.display_name }}</b><small>{{ binding.username }} → {{ binding.target }}</small></span>
             <button type="button" class="danger-button" :disabled="busy" @click="removeBinding(binding)"><Trash2 :size="13" /> 解绑</button>
           </div>
           <form class="binding-form" @submit.prevent="addBinding">
-            <input v-model="bindingForm.user_id" placeholder="用户 ID（数字）" inputmode="numeric" />
-            <input v-model="bindingForm.target" placeholder="企微 userid" maxlength="120" />
+            <div class="candidate-picker">
+              <input v-model="candidateKeyword" placeholder="搜索用户（用户名/姓名/ID）" maxlength="60"
+                     @input="scheduleCandidateSearch" @focus="searchCandidates" />
+              <div v-if="candidateOpen && candidates.length" class="candidate-list">
+                <button v-for="user in candidates" :key="user.id" type="button" class="candidate-row" @click="pickCandidate(user)">
+                  <b>{{ user.display_name }}</b><small>{{ user.username }} · #{{ user.id }}</small>
+                </button>
+              </div>
+            </div>
+            <input v-model="bindingForm.target" :placeholder="selected.channel_type === 'telegram_bot' ? 'TG chat_id（负数表示群）' : '企微 userid'" maxlength="120" />
             <button class="outline-button" type="submit" :disabled="busy">添加绑定</button>
           </form>
+          <p v-if="bindingForm.user_id" class="binding-picked">已选用户 ID：{{ bindingForm.user_id }}</p>
+          <div v-if="selected.channel_type === 'telegram_bot'" class="tg-sync">
+            <div class="tg-sync-head">
+              <span>让收通知的人在 TG 里对 bot 发一句 <code>/start</code>，bot 会把自己的 chat_id 回给他。</span>
+              <button class="outline-button" type="button" :disabled="busy" @click="syncTelegram">立即获取</button>
+            </div>
+            <div v-if="tgChats.length" class="tg-chat-list">
+              <button v-for="chat in tgChats" :key="chat.chat_id" type="button" class="tg-chat" @click="pickChat(chat)">
+                <b>{{ chat.title || chat.type }}</b><small>{{ chat.chat_id }}</small>
+              </button>
+            </div>
+          </div>
         </div>
         <div v-else class="binding-block">
           <h3>推送目标</h3>
@@ -284,6 +365,8 @@ button:disabled{opacity:.5;cursor:not-allowed}
 .create-grid label.wide{grid-column:1/-1}
 .create-grid input,.create-grid select{height:35px;padding:0 9px;border:1px solid #cbd8d2;border-radius:4px;background:#fff;color:#2b4138;font-size:11px}
 .create-actions{display:flex;gap:8px;margin-top:12px}
+.create-hint{margin:0;color:#788980;font-size:10px;line-height:1.6}
+.create-hint.wide{grid-column:1/-1}
 .channel-layout{display:grid;grid-template-columns:minmax(280px,360px) minmax(0,1fr);gap:14px;align-items:start}
 .channel-list{border:1px solid #d9e3de;border-radius:6px;background:#fff;overflow:hidden}
 .channel-row{width:100%;display:flex;align-items:center;gap:10px;padding:12px;border-top:1px solid #edf1ef;text-align:left}
@@ -311,6 +394,22 @@ button:disabled{opacity:.5;cursor:not-allowed}
 .binding-row small{display:block;color:#788980;font-size:9px}
 .binding-form{display:grid;grid-template-columns:1fr 1fr auto;gap:8px;margin-top:12px}
 .binding-form input{height:34px;padding:0 9px;border:1px solid #cbd8d2;border-radius:4px;background:#fff;font-size:11px}
+.candidate-picker{position:relative}
+.candidate-list{position:absolute;z-index:5;left:0;right:0;top:calc(100% + 4px);max-height:220px;overflow-y:auto;border:1px solid #cbd8d2;border-radius:5px;background:#fff;box-shadow:0 8px 20px rgba(37,59,51,.12)}
+.candidate-row{width:100%;display:flex;align-items:baseline;gap:8px;padding:7px 10px;border-top:1px solid #eef2f0;text-align:left;background:#fff}
+.candidate-row:first-child{border-top:0}
+.candidate-row:hover{background:#f2f9f5}
+.candidate-row b{font-size:11px;color:#2b4138}
+.candidate-row small{color:#788980;font-size:9px;font-family:ui-monospace,monospace}
+.binding-picked{margin:8px 0 0;color:#2b8268;font-size:10px}
+.tg-sync{margin-top:10px}
+.tg-sync-head{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:9px 11px;border:1px dashed #cbd8d2;border-radius:5px;background:#f8fbf9;color:#5f7368;font-size:10px;line-height:1.6}
+.tg-sync-head code{padding:1px 4px;border-radius:3px;background:#e6efe9;font-size:10px}
+.tg-chat-list{display:flex;flex-wrap:wrap;gap:6px;margin-top:8px}
+.tg-chat{display:grid;gap:2px;padding:6px 10px;border:1px solid #cbd8d2;border-radius:5px;background:#fff;text-align:left}
+.tg-chat:hover{border-color:#75a996;background:#f6faf8}
+.tg-chat b{font-size:11px;color:#2b4138}
+.tg-chat small{font-family:ui-monospace,monospace;font-size:9px;color:#788980}
 .delivery-row{display:flex;align-items:center;gap:10px;padding:8px 0;border-bottom:1px solid #eef2f0;font-size:10px}
 .delivery-status{min-width:48px;font-weight:700}
 .delivery-status[data-status="sent"]{color:#2b8268}

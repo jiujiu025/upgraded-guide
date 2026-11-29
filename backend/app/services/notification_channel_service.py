@@ -36,7 +36,7 @@ _ASSOCIATED_DATA = b"99ipxin:notification:channel:config:v1"
 CHANNEL_TYPES = {
     "wecom_app": {"label": "企业微信应用消息", "needs_binding": True},
     "wecom_webhook": {"label": "企业微信群机器人", "needs_binding": False},
-    # telegram_bot 二期实施：Adapter 与绑定轮询到位后在此注册。
+    "telegram_bot": {"label": "Telegram 机器人", "needs_binding": True},
 }
 
 DISPATCH_WINDOW_HOURS = 24
@@ -97,7 +97,16 @@ def decrypt_channel_config(value: str) -> str:
 # ---- Adapter：一个渠道一个发送函数，统一 (config, target, title, content) 契约 ----
 
 def _http_client() -> httpx.Client:
-    return httpx.Client(timeout=get_settings().notification_http_timeout_seconds)
+    # Telegram 渠道在境外/香港服务器直连；只有明确配了代理才走代理，
+    # 避免国内部署时必须改代码。
+    proxy = get_settings().telegram_proxy_url or None
+    return httpx.Client(timeout=get_settings().notification_http_timeout_seconds,
+                        proxy=proxy if proxy else None)
+
+
+def _telegram_html_escape(value: str) -> str:
+    """sendMessage 用 HTML parse_mode 时必须转义；客户名里出现 * _ 会让 markdown 解析报 400。"""
+    return value.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
 
 
 def _wecom_access_token(client: httpx.Client, corpid: str, secret: str) -> str:
@@ -142,9 +151,37 @@ def send_wecom_webhook(config: dict, target: str, title: str, content: str) -> N
         raise ChannelError(f"企微群机器人发送失败: {payload.get('errmsg')}")
 
 
+def send_telegram(config: dict, target: str, title: str, content: str) -> None:
+    """Telegram 机器人私聊。target 是 chat_id（数字，群为负数）。
+
+    走 HTML parse_mode：比纯文本好读，且只需转义三个字符，不像 markdown 那样
+    会被客户名里的 * _ 打断。禁用链接预览——通知正文里的 URL 是给站内用的，
+    在 TG 里展开预览既多余又可能碰到被墙域名。
+    """
+    bot_token = config.get("bot_token")
+    if not bot_token:
+        raise ChannelConfigError("Telegram 渠道缺少 bot_token")
+    api_base = (get_settings().telegram_api_base or "https://api.telegram.org").rstrip("/")
+    text = f"<b>{_telegram_html_escape(title)}</b>\n{_telegram_html_escape(content)}"
+    with _http_client() as client:
+        response = client.post(f"{api_base}/bot{bot_token}/sendMessage",
+                               json={"chat_id": target, "text": text, "parse_mode": "HTML",
+                                     "disable_web_page_preview": True})
+    try:
+        payload = response.json()
+    except ValueError:
+        payload = {}
+    if response.status_code >= 400 or payload.get("ok") is False:
+        # 常见：400 chat not found（没先给 bot 发 /start）、403 bot was blocked、
+        # 429 Too Many Requests。统一按可重试上抛，流水里看 last_error 区分。
+        description = payload.get("description") or f"HTTP {response.status_code}"
+        raise ChannelError(f"Telegram 发送失败: {description}")
+
+
 ADAPTERS = {
     "wecom_app": send_wecom_app,
     "wecom_webhook": send_wecom_webhook,
+    "telegram_bot": send_telegram,
 }
 
 
@@ -155,6 +192,111 @@ def send_to_channel(channel: NotificationChannel, target: str, title: str, conte
     config = decrypt_channel_config(channel.config_encrypted)
     import json
     adapter(json.loads(config), target, title, content)
+
+
+# ---- Telegram：让用户自己拿到 chat_id ----
+#
+# 不想为了取一个 chat_id 让人上服务器 curl getUpdates，也不想让用户把消息转发给
+# 第三方 bot（正文就流出去了）。做法：后台轮询代表 bot 收消息，用户对 bot 发
+# /start 或 /id，bot 直接回自己的 chat_id；后台绑定页再一键列出最近会话。
+# 这样"取 chat_id"这一步完全不碰服务器，管理员只需要点一下。
+
+TELEGRAM_SEEN_PREFIX = "telegram_seen:"
+TELEGRAM_SEEN_TTL_SECONDS = 3600
+
+
+def _telegram_api(config: dict, method: str, payload: dict | None = None) -> dict:
+    bot_token = config.get("bot_token")
+    if not bot_token:
+        raise ChannelConfigError("Telegram 渠道缺少 bot_token")
+    api_base = (get_settings().telegram_api_base or "https://api.telegram.org").rstrip("/")
+    url = f"{api_base}/bot{bot_token}/{method}"
+    with _http_client() as client:
+        response = client.get(url) if payload is None else client.post(url, json=payload)
+    try:
+        body = response.json()
+    except ValueError:
+        body = {}
+    if response.status_code >= 400 or body.get("ok") is False:
+        raise ChannelError(f"Telegram {method} 失败: {body.get('description') or response.status_code}")
+    return body
+
+
+def _seen_store():
+    """最近会话缓存放 Redis（与限流同一个实例）；没配 Redis 就不缓存，功能降级为
+    "只回 chat_id、不列表"，不影响发送。"""
+    try:
+        from app.core.config import get_settings as _get
+        if not _get().redis_url:
+            return None
+        from redis import Redis
+        return Redis.from_url(_get().redis_url, decode_responses=True,
+                              socket_connect_timeout=2, socket_timeout=2)
+    except Exception:  # noqa: BLE001 - 缓存不可用绝不能影响主流程
+        return None
+
+
+def _seen_key(channel_id: int) -> str:
+    return f"{TELEGRAM_SEEN_PREFIX}{channel_id}"
+
+
+def recent_telegram_chats(channel_id: int) -> list[dict]:
+    store = _seen_store()
+    if store is None:
+        return []
+    try:
+        raw = store.get(_seen_key(channel_id))
+        import json
+        return json.loads(raw) if raw else []
+    except Exception:  # noqa: BLE001
+        return []
+
+
+def _remember_chat(channel_id: int, chat: dict) -> None:
+    store = _seen_store()
+    if store is None:
+        return
+    import json
+    chats = [item for item in recent_telegram_chats(channel_id) if item.get("chat_id") != chat["chat_id"]]
+    chats.insert(0, chat)
+    try:
+        store.setex(_seen_key(channel_id), TELEGRAM_SEEN_TTL_SECONDS, json.dumps(chats[:20], ensure_ascii=False))
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def poll_telegram_chats(channel: NotificationChannel, *, timeout_seconds: int = 0) -> dict:
+    """拉一次该 bot 的消息：回 /id 与 /start，并记录最近会话。
+
+    只做绑定辅助（回一条 chat_id），不写投递流水、不发业务通知。绑定仍由管理员
+    在后台确认——推送地址不能让用户自己填，否则可以改成别人的。
+    """
+    import json as _json
+
+    config = _json.loads(decrypt_channel_config(channel.config_encrypted))
+    payload = _telegram_api(config, "getUpdates",
+                            {"timeout": timeout_seconds, "allowed_updates": ["message"]})
+    handled = 0
+    for update in payload.get("result") or []:
+        message = update.get("message") or {}
+        chat = message.get("chat") or {}
+        chat_id = chat.get("id")
+        if chat_id is None:
+            continue
+        title = chat.get("title") or " ".join(
+            filter(None, [chat.get("first_name"), chat.get("last_name")])
+        ) or chat.get("username") or chat.get("type") or ""
+        _remember_chat(channel.id, {"chat_id": str(chat_id), "title": title, "type": chat.get("type", "")})
+        command = (message.get("text") or "").strip().split("@")[0]
+        if command in ("/start", "/id"):
+            _telegram_api(config, "sendMessage", {
+                "chat_id": chat_id,
+                "text": (f"Chat ID: <code>{chat_id}</code>\n"
+                         "Send this ID to your administrator to enable notifications."),
+                "parse_mode": "HTML",
+            })
+            handled += 1
+    return {"handled": handled, "updates": len(payload.get("result") or [])}
 
 
 # ---- 分发 ----

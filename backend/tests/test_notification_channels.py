@@ -259,3 +259,168 @@ def test_user_sees_and_toggles_own_bindings(api):
     counts = service.dispatch_pending_notifications(api.db, utcnow())
     monkeypatch.undo()
     assert counts["created"] == 0 and not calls
+
+
+def make_telegram_channel(api):
+    response = api.post("/api/admin/notification-channels", json={
+        "channel_type": "telegram_bot",
+        "name": "TG 运营通知",
+        "config": {"bot_token": "123456:AAH-test-token"},
+    }, headers=auth(token(api, "admin", "Admin_123456")))
+    assert response.status_code == 201, response.text
+    return response.json()
+
+
+def test_telegram_channel_requires_bot_token(api):
+    admin_headers = auth(token(api, "admin", "Admin_123456"))
+    missing = api.post("/api/admin/notification-channels",
+                       json={"channel_type": "telegram_bot", "name": "x", "config": {}}, headers=admin_headers)
+    assert missing.status_code == 422
+    assert "bot_token" in missing.json()["detail"]
+    channel = make_telegram_channel(api)
+    assert channel["channel_type_label"] == "Telegram 机器人"
+    assert channel["needs_binding"] is True
+    # bot_token 与 webhook 一样属于密钥：列表接口不得回显。
+    listing = api.get("/api/admin/notification-channels", headers=admin_headers)
+    assert "AAH-test-token" not in listing.text
+
+
+def test_telegram_send_escapes_html_and_calls_send_message(api, monkeypatch):
+    captured = {}
+
+    class FakeResponse:
+        status_code = 200
+        def json(self):
+            return {"ok": True, "result": {"message_id": 1}}
+
+    class FakeClient:
+        def __enter__(self): return self
+        def __exit__(self, *args): return False
+        def post(self, url, json=None):
+            captured.setdefault("url", url)
+            captured.setdefault("json", json)
+            return FakeResponse()
+
+    monkeypatch.setattr(service, "_http_client", lambda: FakeClient())
+    make_telegram_channel(api)
+    api.db.expire_all()
+    channel = api.db.scalar(select(NotificationChannel))
+    service.send_to_channel(channel, "-1001234567890", "订单 <新> & 提醒", "客户 A*B 下单")
+
+    assert captured["url"].endswith("/bot123456:AAH-test-token/sendMessage")
+    payload = captured["json"]
+    assert payload["chat_id"] == "-1001234567890"
+    assert payload["parse_mode"] == "HTML"
+    assert payload["disable_web_page_preview"] is True
+    # 尖括号与 & 必须转义，否则 TG 直接 400。
+    assert "&lt;新&gt;" in payload["text"] and "&amp;" in payload["text"]
+    assert "<新>" not in payload["text"]
+
+
+def test_telegram_error_is_retryable_channel_error(api, monkeypatch):
+    class FakeResponse:
+        status_code = 400
+        def json(self):
+            return {"ok": False, "description": "Bad Request: chat not found"}
+
+    class FakeClient:
+        def __enter__(self): return self
+        def __exit__(self, *args): return False
+        def post(self, url, json=None): return FakeResponse()
+
+    monkeypatch.setattr(service, "_http_client", lambda: FakeClient())
+    make_telegram_channel(api)
+    api.db.expire_all()
+    channel = api.db.scalar(select(NotificationChannel))
+    with pytest.raises(service.ChannelError) as error:
+        service.send_to_channel(channel, "999", "t", "c")
+    assert "chat not found" in str(error.value)
+
+
+def test_telegram_dispatch_delivers_to_bound_chat_id(api, monkeypatch):
+    channel = make_telegram_channel(api)
+    api.db.expire_all()
+    api.db.add(NotificationChannelBinding(user_id=api.users["sales_a"].id,
+                                          channel_id=channel["id"], target="778899"))
+    add_notification(api.db, api.users["sales_a"].id, category="order")
+    api.db.expire_all()
+    calls = []
+    monkeypatch.setattr(service, "send_to_channel",
+                        lambda channel_obj, target, title, content: calls.append((channel_obj.channel_type, target)))
+    counts = service.dispatch_pending_notifications(api.db, utcnow())
+    assert counts["delivered"] == 1
+    assert calls == [("telegram_bot", "778899")]
+
+
+def test_telegram_poll_replies_chat_id_and_lists_recent_chats(api, monkeypatch):
+    """后台替代 bot 收消息：/start 与 /id 都回 chat_id，并缓存会话供一键绑定。"""
+    sent, updates_calls = [], []
+
+    def fake_api(config, method, payload=None):
+        updates_calls.append(method)
+        if method == "getUpdates":
+            return {"ok": True, "result": [
+                {"message": {"chat": {"id": 778899, "type": "private", "first_name": "Jiu"},
+                             "text": "/start"}},
+                {"message": {"chat": {"id": -1001234567890, "type": "supergroup", "title": "99IP 运维"},
+                             "text": "/id@jiu_bot"}},
+                {"message": {"chat": {"id": 778899, "type": "private", "first_name": "Jiu"},
+                             "text": "随便聊聊"}},
+            ]}
+        sent.append(payload)
+        return {"ok": True, "result": {}}
+
+    monkeypatch.setattr(service, "_telegram_api", fake_api)
+    make_telegram_channel(api)
+    api.db.expire_all()
+    channel = api.db.scalar(select(NotificationChannel))
+    result = service.poll_telegram_chats(channel)
+    assert result["handled"] == 2 and result["updates"] == 3
+    # 两条命中命令的消息各回一条，普通聊天不回。
+    assert len(sent) == 2
+    assert "<code>778899</code>" in sent[0]["text"]
+    assert "<code>-1001234567890</code>" in sent[1]["text"]
+
+
+def test_telegram_sync_endpoint_returns_chats(api, monkeypatch):
+    admin_headers = auth(token(api, "admin", "Admin_123456"))
+    channel = make_telegram_channel(api)
+    chats = [{"chat_id": "556677", "title": "销售 A", "type": "private"}]
+    # 路由模块是 from ... import 拿到的引用，必须打在路由模块自己的命名空间上，
+    # 打在 service 上是无效的（会真的去请求 Telegram）。
+    from app.api import notification_channel_routes as routes
+    monkeypatch.setattr(routes, "poll_telegram_chats", lambda channel_obj: {"handled": 1, "updates": 1})
+    monkeypatch.setattr(routes, "recent_telegram_chats", lambda channel_id: chats)
+    response = api.post(f"/api/admin/notification-channels/{channel['id']}/sync-telegram", headers=admin_headers)
+    assert response.status_code == 200, response.text
+    assert response.json()["chats"] == chats
+    # 非 Telegram 渠道不允许同步。
+    webhook = make_webhook_channel(api)
+    assert api.post(f"/api/admin/notification-channels/{webhook['id']}/sync-telegram",
+                    headers=admin_headers).status_code == 422
+
+
+def test_binding_candidates_search(api):
+    admin_headers = auth(token(api, "admin", "Admin_123456"))
+    api.db.add(User(username="sales_b", password_hash=hash_password("Sales_123456"),
+                    role="sales", display_name="销售 乙"))
+    api.db.commit()
+    # 空关键字：列出启用用户，供直接点选。
+    all_rows = api.get("/api/admin/notification-channels/binding-candidates", headers=admin_headers)
+    assert all_rows.status_code == 200
+    assert {row["username"] for row in all_rows.json()} >= {"admin", "sales_a", "sales_b"}
+    # 按姓名/用户名模糊搜；数字关键字按 ID 精确补一档。
+    by_name = api.get("/api/admin/notification-channels/binding-candidates",
+                      params={"keyword": "乙"}, headers=admin_headers).json()
+    assert [row["username"] for row in by_name] == ["sales_b"]
+    by_id = api.get("/api/admin/notification-channels/binding-candidates",
+                    params={"keyword": str(api.users["sales_a"].id)}, headers=admin_headers).json()
+    assert any(row["username"] == "sales_a" for row in by_id)
+    # 销售不可见：候选列表含全员账号，不能让销售枚举（必须先测，否则停用后登录不上）。
+    assert api.get("/api/admin/notification-channels/binding-candidates",
+                   headers=auth(token(api, "sales_a", "Sales_123456"))).status_code == 403
+    # 停用用户不应出现在候选里（否则绑定了也推不通）。
+    api.users["sales_a"].is_active = False
+    api.db.commit()
+    assert all(row["username"] != "sales_a" for row in api.get(
+        "/api/admin/notification-channels/binding-candidates", headers=admin_headers).json())

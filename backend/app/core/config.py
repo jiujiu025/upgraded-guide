@@ -100,6 +100,12 @@ class Settings(BaseSettings):
     # 通知渠道分发：外部 IM 接口的超时（秒）与每轮批量上限（防限流风暴）。
     notification_http_timeout_seconds: float = 10.0
     notification_dispatch_batch_limit: int = 50
+    # Telegram 通知渠道。香港/境外服务器可直连 api.telegram.org，默认留空；
+    # 若部署在大陆或出口受限，把 api_base 指到自建反代域名（或代理）即可，
+    # 不需要改代码。代理建议走 api_base 反代而不是 PROXY_URL——反代不带凭据，
+    # 换机器时只改一处配置。
+    telegram_api_base: str = "https://api.telegram.org"
+    telegram_proxy_url: str | None = None
     model_config = SettingsConfigDict(env_file=".env", extra="ignore", hide_input_in_errors=True)
 
     @model_validator(mode="after")
@@ -137,6 +143,10 @@ class Settings(BaseSettings):
             raise ValueError("通知渠道 HTTP 超时时间必须大于 0")
         if not 1 <= self.notification_dispatch_batch_limit <= 500:
             raise ValueError("通知分发每轮批量必须在 1 到 500 之间")
+        if not self.telegram_api_base.startswith(("https://", "http://")):
+            raise ValueError("TELEGRAM_API_BASE 必须是 http(s) 地址")
+        if self.telegram_proxy_url and "://" not in self.telegram_proxy_url:
+            raise ValueError("TELEGRAM_PROXY_URL 必须带协议前缀，如 socks5:// 或 http://")
         if not 100 <= self.payment_sandbox_max_cents <= 10000000:
             raise ValueError("沙箱单笔上限必须在 1 元到 10 万元之间（单位：分）")
         if not 1 <= self.db_pool_size <= 50 or not 0 <= self.db_max_overflow <= 50:

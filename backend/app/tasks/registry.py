@@ -64,6 +64,10 @@ def _notification_dispatch(db: Session, now: datetime) -> dict:
     return notifications.notification_dispatch(db, now)
 
 
+def _telegram_bind_helper(db: Session, now: datetime) -> dict:
+    return notifications.telegram_bind_helper(db, now)
+
+
 def _transit_retry(db: Session, now: datetime) -> dict:
     settings = get_settings()
     return transit.retry_pending_transit(
@@ -97,6 +101,9 @@ SPECS = (
     TaskSpec("line_expiry_reminders", "线路到期提醒", 360, _line_expiry_reminders),
     # 通知分发：站内信落库后 1 分钟内推到企微等渠道；幂等靠投递流水唯一约束。
     TaskSpec("notification_dispatch", "通知渠道分发", 1, _notification_dispatch),
+    # Telegram 绑定助手：替 bot 收 /start 与 /id，回 chat_id 并缓存最近会话。
+    # 只有用户主动发消息才有活干，1 分钟一轮的成本就是一次短请求。
+    TaskSpec("telegram_bind_helper", "Telegram 绑定助手", 1, _telegram_bind_helper),
     # 待开通中转自动重试。排在这里是因为它要改面板模板并重启 Xray：
     # 每轮最多 3 单、同机每轮只重启一次，别和上面的关单/到期挤在一起。
     TaskSpec("transit_retry", "待开通中转自动重试",
