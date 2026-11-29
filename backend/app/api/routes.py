@@ -23,7 +23,7 @@ from app.schemas.common import (
     AssignCustomerIn, CaptchaChallengeOut, CompleteRenewalIn, CreateSalesUserIn, CustomerIn, CustomerLineNoteIn, CustomerLineOut, CustomerOut,
     DeliverOrderIn, InviteCodeCreateIn, InviteCodeOut, InviteCodePublicOut, LineIn, LineOut, LoginIn, NotificationOut, OnBehalfOrderIn, OrderIn, RegisterIn,
     OrderOut, OrderPageOut, OrderPreviewIn, OrderPreviewOut, PasswordRecoveryIn, ProductOut, PublicProductOut,
-    RegionOut, RenewalIn, TokenOut, UpdateSalesUserIn, UserOut,
+    RegionOut, RenewalIn, SalesRegisterIn, SalesReviewIn, TokenOut, UpdateSalesUserIn, UserOut,
     SecurityQuestionsUpdateIn,
 )
 from app.api.pagination import DEFAULT_PAGE_SIZE, MAX_PAGE_SIZE, counts_by, like_pattern, page_payload, paginate
@@ -53,7 +53,8 @@ from app.data.site_catalog import (
 )
 from app.services.supplier_service import RESOURCE_CATEGORY_CODES
 from app.services.registration_service import (enforce_captcha_rate_limit, enforce_invite_check_rate_limit, enforce_login_rate_limit,
-    enforce_password_recovery_rate_limit, enforce_public_rate_limit, enforce_registration_rate_limit)
+    enforce_password_recovery_rate_limit, enforce_public_rate_limit, enforce_registration_rate_limit, enforce_sales_register_rate_limit)
+from app.services import sales_application_service as sales_apply
 from app.services.captcha_service import CaptchaError, issue_challenge, verify_challenge
 from app.services.session_service import (SessionError, create_session, csrf_token, find_refresh,
     revoke_session, revoke_user_sessions, rotate_session, validate_session)
@@ -423,6 +424,11 @@ def login(
                 user.locked_until = now + timedelta(minutes=15)
         if user:
             db.commit()
+        # 密码对了、账号是"申请被拒"这个特定状态：告诉申请人原因。
+        # 门槛卡在 password_valid 之后——密码错的人拿不到"这个账号被拒过"这个信息。
+        rejection = sales_apply.rejection_reason_for(db, user) if (user and password_valid) else None
+        if rejection:
+            raise HTTPException(status_code=403, detail=f"销售注册申请未通过：{rejection}")
         raise HTTPException(status_code=401, detail=LOGIN_ERROR_DETAIL)
     if portal and _role_portal(user) != portal:
         _record_sales_login(db, user, request, "failed", "wrong_portal")
@@ -891,6 +897,54 @@ def public_register(
     except Exception as exc:
         db.rollback()
         raise HTTPException(status_code=503, detail="注册暂时不可用，请稍后重试") from exc
+
+
+@router.get("/public/sales-registration")
+def public_sales_registration_status():
+    """官网/销售登录页判断要不要显示"注册成为销售"入口。只回一个布尔，不泄露别的。"""
+    return {"open": sales_apply.registration_open()}
+
+
+@router.post("/public/register-sales", status_code=201)
+def public_register_sales(
+    payload: SalesRegisterIn,
+    request: Request,
+    db: Session = Depends(get_db),
+    _: None = Depends(enforce_sales_register_rate_limit),
+):
+    """销售自助注册：只建待审账号，不发会话。
+
+    **不返回 TokenOut**：申请人此时没有任何权限，给个会话等于让前端"看起来登录成功"
+    然后每个接口都 403，体验和安全性都更差。响应里只有"待审核"这一件事。
+    """
+    if not _origin_allowed(request):
+        raise HTTPException(status_code=403, detail="请求来源无效")
+    sales_apply.ensure_registration_open()
+    # 验证码同样放在最前面：用户名占用、手机号重复都是可探测信号。
+    try:
+        verify_challenge(payload.captcha_token, payload.captcha_selection)
+    except CaptchaError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    try:
+        applicant = sales_apply.create_pending_sales(
+            db,
+            username=payload.username,
+            password_hash=hash_password(payload.password),
+            display_name=payload.display_name or payload.username,
+            phone=payload.phone,
+            note=payload.note,
+        )
+    except ValueError as exc:
+        # 不告诉对方"这个用户名已被占用"——销售账号用户名可枚举，等于免费送一份员工名单。
+        raise HTTPException(status_code=400, detail="无法完成申请，请检查信息或更换用户名") from exc
+    except IntegrityError as exc:
+        db.rollback()
+        raise HTTPException(status_code=400, detail="无法完成申请，请检查信息或更换用户名") from exc
+    sales_apply.notify_application(db, applicant)
+    write_audit(db, applicant, "register_apply", "user", applicant.id,
+                f"用户名={applicant.username}; 手机={applicant.phone or '-'}")
+    db.commit()
+    return {"status": "pending", "message": "申请已提交，管理员审核通过后即可登录销售工作台"}
 
 
 @router.get("/public/products", response_model=list[PublicProductOut])
@@ -2571,6 +2625,59 @@ def admin_list_sales_users(
         } for item in users],
         "total": total, "page": page, "page_size": page_size,
     }
+
+
+@router.get("/admin/sales-applications")
+def admin_sales_applications(
+    status: str = Query(default="pending", pattern="^(pending|approved|rejected|all)$"),
+    db: Session = Depends(get_db),
+    _: User = Depends(require_roles("super_admin")),
+):
+    """销售注册申请队列。默认只看待审——这是管理员打开页面唯一要做的事。
+
+    三态判定（与 sales_application_service 一致）：
+    - 待审：is_active=False 且 sales_reviewed_at 为空
+    - 已拒：is_active=False 且 sales_reviewed_at 非空
+    - 已启用：is_active=True
+    """
+    query = select(User).where(User.role == "sales")
+    if status == "pending":
+        query = query.where(User.is_active.is_(False), User.sales_reviewed_at.is_(None))
+    elif status == "approved":
+        query = query.where(User.is_active.is_(True))
+    elif status == "rejected":
+        query = query.where(User.is_active.is_(False), User.sales_reviewed_at.is_not(None))
+    rows = db.scalars(query.order_by(User.created_at.desc(), User.id.desc()).limit(200)).all()
+    pending_count = db.scalar(select(func.count()).select_from(User).where(
+        User.role == "sales", User.is_active.is_(False), User.sales_reviewed_at.is_(None))) or 0
+    return {
+        # 待审数单独给：侧栏红点/角标要用，不该让前端再请求一次。
+        "pending_count": pending_count,
+        "items": [{
+            "id": item.id, "username": item.username, "display_name": item.display_name,
+            "phone": item.phone, "note": item.sales_apply_note, "is_active": item.is_active,
+            "reviewed_at": item.sales_reviewed_at, "created_at": item.created_at,
+        } for item in rows],
+    }
+
+
+@router.post("/admin/sales-applications/{user_id}/review", response_model=UserOut)
+def admin_review_sales_application(user_id: int, payload: SalesReviewIn,
+                                   db: Session = Depends(get_db),
+                                   actor: User = Depends(require_roles("super_admin"))):
+    """同意/拒绝。只有 super_admin 有权限——和手工建销售账号保持同一道闸。"""
+    if payload.approve:
+        target = sales_apply.approve(db, actor, user_id, reason=payload.reason,
+                                     display_name=payload.display_name)
+        action, note = "approve_sales_apply", "同意"
+    else:
+        target = sales_apply.reject(db, actor, user_id, payload.reason or "")
+        action, note = "reject_sales_apply", "拒绝"
+    write_audit(db, actor, action, "user", target.id,
+                f"用户名={target.username}; {note}; 原因={(payload.reason or '-')}")
+    db.commit()
+    db.refresh(target)
+    return target
 
 
 @router.patch("/admin/sales-users/{sales_id}")

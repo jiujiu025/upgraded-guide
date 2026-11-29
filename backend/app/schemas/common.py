@@ -13,6 +13,81 @@ class UserOut(BaseModel):
     display_name: str
     role: str
     must_change_password: bool = False
+    is_active: bool = True
+    phone: str | None = None
+    sales_apply_note: str | None = None
+    sales_reviewed_at: datetime | None = None
+
+
+class SalesRegisterIn(BaseModel):
+    """销售自助注册：只收申请资料，不收角色、不收 is_active。
+
+    角色由后端写死成 ``sales`` 且 ``is_active=False``——申请人拿到账号密码，
+    但在超级管理员同意之前登录不进去（网关层 401，不是前端藏个按钮）。
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    username: str = Field(min_length=3, max_length=80)
+    password: str = Field(min_length=10, max_length=128)
+    display_name: str = Field(min_length=1, max_length=120)
+    phone: str = Field(min_length=5, max_length=40)
+    # 申请理由：让管理员在点"同意"之前有一点判断依据，而不是只看一个用户名。
+    note: str | None = Field(default=None, max_length=500)
+    captcha_token: str | None = Field(default=None, max_length=4096)
+    captcha_selection: list[int] | None = Field(default=None, max_length=9)
+
+    @field_validator("username")
+    @classmethod
+    def validate_username(cls, value: str) -> str:
+        normalized = value.strip().lower()
+        if len(normalized) < 3 or not re.fullmatch(r"[a-z0-9][a-z0-9_.-]*", normalized):
+            raise ValueError("用户名只能包含小写字母、数字、点、下划线和短横线")
+        return normalized
+
+    @field_validator("password")
+    @classmethod
+    def validate_password(cls, value: str) -> str:
+        checks = (r"[a-z]", r"[A-Z]", r"\d", r"[^A-Za-z0-9]")
+        if not all(re.search(pattern, value) for pattern in checks):
+            raise ValueError("密码必须包含大小写字母、数字和特殊字符")
+        if len(value.encode("utf-8")) > 72:
+            raise ValueError("密码 UTF-8 长度不能超过 72 字节")
+        return value
+
+    @field_validator("phone")
+    @classmethod
+    def validate_phone(cls, value: str) -> str:
+        digits = re.sub(r"[\s\-()]", "", value or "")
+        if not re.fullmatch(r"\+?\d{6,20}", digits):
+            raise ValueError("请填写有效的手机号")
+        return digits
+
+    @field_validator("display_name", "note")
+    @classmethod
+    def strip_text(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        return value.strip() or None
+
+
+class SalesReviewIn(BaseModel):
+    """审批：同意就是启用账号，拒绝就是写清原因并保持停用。
+
+    "拒绝必须写原因"放在服务层校验，不放在这里：字段校验器里读 ``approve``
+    依赖字段声明顺序和校验短路，读不到时会静默放过——这种规则必须能单测到。
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    approve: bool
+    reason: str | None = Field(default=None, max_length=500)
+    display_name: str | None = Field(default=None, max_length=120)
+
+    @field_validator("reason", "display_name")
+    @classmethod
+    def strip_optional(cls, value: str | None) -> str | None:
+        return (value or "").strip() or None
 
 
 class LoginIn(BaseModel):

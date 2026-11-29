@@ -144,6 +144,15 @@ def enforce_captcha_rate_limit(request: Request) -> None:
     _enforce(request, "captcha", settings.captcha_rate_limit)
 
 
+def enforce_sales_register_rate_limit(request: Request) -> None:
+    """销售自助注册：比客户注册更紧（默认 3 次/分钟）。
+
+    销售账号在后台是"能看客户数据"的角色，就算待审也最好别让人批量堆申请把
+    审批队列淹掉。IP 粒度足够，真被刷时换 IP 的成本会先于人工审不过来。
+    """
+    _enforce(request, "register_sales", settings.sales_register_rate_limit)
+
+
 def enforce_public_rate_limit(request: Request) -> None:
     """公开只读接口（产品列表、算价预览）的每 IP 限流。
 

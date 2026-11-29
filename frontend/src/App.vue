@@ -54,13 +54,16 @@ function go(path) { menuOpen.value = false; router.push(path) }
           <div class="header-actions">
             <button v-if="workspaceHome" class="login-link" @click="go(workspaceHome.path)">{{ workspaceHome.label }}</button>
             <button v-else class="login-link" @click="go('/login')">客户登录</button>
+            <!-- 注册入口：客户拿到销售发的邀请链接时会直接跳 /register?invite=，
+                 但没拿链接的人也需要能从首页找到注册口，否则只能靠人转链接。 -->
+            <button v-if="!workspaceHome" class="login-link" @click="go('/register')">免费注册</button>
             <button class="button button-small" @click="go(buyPath)">立即选购 <ArrowUpRight :size="15" /></button>
             <button class="mobile-menu" aria-label="打开菜单" @click="menuOpen = true"><Menu :size="22" /></button>
           </div>
         </header>
         <div v-if="menuOpen" class="mobile-drawer">
           <div class="drawer-head"><BrandLogo /><button aria-label="关闭菜单" @click="menuOpen = false"><X :size="22" /></button></div>
-          <nav><button v-for="item in [['产品服务','/products'],['覆盖地区','/regions'],['解决方案','/about'],['用户教程','/help'],['资源中心','/resources'],['联系我们','/contact']]" :key="item[1]" @click="go(item[1])">{{ item[0] }}</button></nav>
+          <nav><button v-for="item in [['产品服务','/products'],['覆盖地区','/regions'],['解决方案','/about'],['用户教程','/help'],['资源中心','/resources'],['联系我们','/contact']]" :key="item[1]" @click="go(item[1])">{{ item[0] }}</button><button v-if="!workspaceHome" @click="go('/register')">免费注册</button></nav>
           <button v-if="workspaceHome" class="button drawer-cta" @click="go(workspaceHome.path)">{{ workspaceHome.label }}</button>
           <button class="button drawer-cta" @click="go(buyPath)">立即选购 <ArrowUpRight :size="15" /></button>
         </div>

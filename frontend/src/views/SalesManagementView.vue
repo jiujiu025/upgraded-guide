@@ -7,6 +7,7 @@ import {
   resetAdminUserPassword, startImpersonation, updateAdminSalesUser, updateAdminUserAccess,
 } from '../api'
 import { session } from '../api/session'
+import SalesApplyQueue from '../components/SalesApplyQueue.vue'
 
 const router = useRouter()
 // 模拟登录只给超级管理员：普通 admin 能看到销售管理页，但不能以别人身份进去
@@ -242,6 +243,9 @@ function refresh() {
 
     <div v-if="notice" class="console-notice" role="status"><Check :size="16" />{{ notice }}</div>
     <div v-if="error" class="console-error" role="alert"><CircleAlert :size="16" />{{ error }}<button type="button" aria-label="关闭提示" @click="error = ''"><X :size="15" /></button></div>
+
+    <!-- 自助注册的申请在这里审：同意即启用账号，拒绝必须写原因（申请人登录时能看到）。 -->
+    <SalesApplyQueue @reviewed="refresh" />
 
     <section v-if="creating" class="create-section">
       <div class="section-title"><div><h2>新建销售账号</h2><p>账号创建后可从销售登录入口登录；初始密码请通过独立安全渠道交付。</p></div><button class="icon-button" aria-label="关闭新建表单" @click="creating = false"><X :size="17" /></button></div>

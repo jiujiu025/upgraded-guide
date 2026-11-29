@@ -99,7 +99,7 @@ export function impersonationBelongsToPath(path = '') {
   return path === '/sales' || path.startsWith('/sales/') || path === '/client' || path.startsWith('/client/')
 }
 
-const LOGIN_PATHS = ['/login', '/register', '/admin/login', '/sales/login']
+const LOGIN_PATHS = ['/login', '/register', '/admin/login', '/sales/login', '/sales/register']
 
 /** 登录/注册页永远不携带模拟态：在这里恢复它，只会换来 401 与跳转循环。 */
 export function isAuthEntryPath(path = '') {
