@@ -250,3 +250,24 @@ def test_admin_line_records_filter_by_note_color(api):
         headers=headers,
     )
     assert bad.status_code == 422
+
+
+def test_customer_lines_pagination_is_backward_compatible(api):
+    """传 page 返回分页对象，不传仍是裸数组。
+
+    收件箱（InboxView）直接按数组解析 /customer/lines，改结构会把它打挂，
+    所以这里用一个用例把两种形态都钉住。
+    """
+    headers = _headers(api)
+
+    legacy = api.get("/api/customer/lines", headers=headers)
+    assert legacy.status_code == 200
+    assert isinstance(legacy.json(), list)
+
+    paged = api.get("/api/customer/lines", params={"page": 1, "page_size": 10}, headers=headers)
+    assert paged.status_code == 200
+    body = paged.json()
+    assert isinstance(body, dict)
+    assert body["page"] == 1 and body["page_size"] == 10
+    assert body["total"] >= 1
+    assert "status_counts" in body and "color_counts" in body

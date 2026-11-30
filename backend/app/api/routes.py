@@ -6,7 +6,7 @@ from uuid import uuid4
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, Request, Response
 from pydantic import BaseModel, ConfigDict, Field
-from sqlalchemy import func, select, update
+from sqlalchemy import func, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -1345,12 +1345,70 @@ def customer_cancel_order(order_id: int, db: Session = Depends(get_db), user: Us
         raise
 
 
-@router.get("/customer/lines", response_model=list[CustomerLineOut])
-def customer_lines(db: Session = Depends(get_db), user: User = Depends(require_roles("customer"))):
+@router.get("/customer/lines")
+def customer_lines(
+    page: int | None = Query(default=None, ge=1),
+    page_size: int = Query(default=20, ge=1, le=200),
+    status: str | None = Query(default=None, max_length=30),
+    keyword: str | None = Query(default=None, max_length=120),
+    note_color: str | None = Query(default=None, pattern="^(blue|amber|green|purple)$"),
+    expiring_days: int | None = Query(default=None, ge=0, le=365),
+    db: Session = Depends(get_db),
+    user: User = Depends(require_roles("customer")),
+):
+    """客户的线路列表。
+
+    **兼容两种返回**：不传 ``page`` 时仍是原来的裸数组（收件箱等老调用方按数组解析，
+    改结构会直接把它们打挂）；传了 ``page`` 才返回 ``{items,total,page,page_size}``。
+
+    分页必须放服务端：之前全量返回，客户线路一多，前端既给不出准确页码，
+    也没法只渲染当前页。筛选项（状态/关键词/标签色/临期）同样走 SQL，
+    否则"共 N 条"和实际翻页对不上。
+    """
     customer = get_customer_profile(db, user)
-    lines = db.scalars(select(CustomerLine).where(CustomerLine.customer_id == customer.id).order_by(CustomerLine.started_at.desc())).all()
+    filters = [CustomerLine.customer_id == customer.id]
+    if status:
+        filters.append(CustomerLine.status == status)
+    if note_color:
+        filters.append(CustomerLine.note_color == note_color)
+    if keyword and keyword.strip():
+        like = f"%{keyword.strip()}%"
+        # 搜备注、IP 与线路名：客户记的是"主账号专用""美国-xxx"，不一定记得 IP
+        filters.append(or_(
+            CustomerLine.customer_note.ilike(like),
+            CustomerLine.static_ip.ilike(like),
+        ))
+    if expiring_days is not None:
+        deadline = utcnow() + timedelta(days=expiring_days)
+        filters.append(CustomerLine.expires_at.is_not(None))
+        filters.append(CustomerLine.expires_at <= deadline)
+
+    query = select(CustomerLine).where(*filters).order_by(CustomerLine.started_at.desc(), CustomerLine.id.desc())
     cache: dict = {}
-    return [customer_line_payload(db, line, cache) for line in lines]
+    if page is None:
+        return [customer_line_payload(db, line, cache) for line in db.scalars(query).all()]
+
+    total = db.scalar(select(func.count()).select_from(query.subquery())) or 0
+    rows = db.scalars(query.offset((page - 1) * page_size).limit(page_size)).all()
+    # status_counts / color_counts 都取**全量**（不叠加本次筛选）：
+    # 翻页后前端手里只有 20 条，拿当页算出来的数量会随翻页跳动，
+    # 用户会以为"蓝色线路从 3 条变成了 1 条"。
+    counts_rows = db.execute(
+        select(CustomerLine.status, func.count())
+        .where(CustomerLine.customer_id == customer.id)
+        .group_by(CustomerLine.status)
+    ).all()
+    color_rows = db.execute(
+        select(CustomerLine.note_color, func.count())
+        .where(CustomerLine.customer_id == customer.id, CustomerLine.note_color.is_not(None))
+        .group_by(CustomerLine.note_color)
+    ).all()
+    return {
+        "items": [customer_line_payload(db, line, cache) for line in rows],
+        "total": total, "page": page, "page_size": page_size,
+        "status_counts": {status_: int(count) for status_, count in counts_rows},
+        "color_counts": {color: int(count) for color, count in color_rows},
+    }
 
 
 @router.post("/customer/lines", response_model=OrderOut)

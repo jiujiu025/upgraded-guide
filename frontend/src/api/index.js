@@ -175,7 +175,8 @@ export const getCustomerOrders = (params = {}) => client.get('/customer/orders',
 export const getCustomerOrder = (id) => client.get(`/customer/orders/${id}`)
 export const createCustomerOrder = (payload) => client.post('/customer/orders', payload)
 export const cancelCustomerOrder = (id) => client.post(`/customer/orders/${id}/cancel`)
-export const getCustomerLines = () => client.get('/customer/lines')
+// 不传 params 时后端仍返回裸数组（兼容收件箱）；传 page 才返回分页结构
+export const getCustomerLines = (params = undefined) => client.get('/customer/lines', params ? { params } : undefined)
 export const getCustomerLine = (id) => client.get(`/customer/lines/${id}`)
 export const updateCustomerLineNote = (id, payload) => client.patch(`/customer/lines/${id}/note`, payload)
 export const getCustomerRenewals = () => client.get('/customer/renewals')

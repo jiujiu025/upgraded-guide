@@ -11,6 +11,7 @@ import {
   ArrowUpCircle,
   Bell,
   Box,
+  ChevronDown,
   ChevronLeft,
   ChevronRight,
   CircleAlert,
@@ -172,6 +173,31 @@ function resetLineFilters() {
   filters.expiry = "";
   editingLineId.value = null;
 }
+// 线路列表分页：走服务端，页码与"共 N 条"才对得上（之前全量返回，翻页无从谈起）
+const linePage = ref(1);
+const linePageSize = 20;
+const lineTotal = ref(0);
+const lineStatusCounts = ref({});
+const lineColorCounts = ref({});
+const lineStatusOptions = computed(() => Object.keys(lineStatusCounts.value).sort());
+// 页码序列：首尾常驻 + 当前页前后各 1 页，其余折叠成省略号。
+// 线路多到几十页时，把 40 个页码平铺出来反而没人能点准。
+const linePageItems = computed(() => {
+  const total = linePages.value;
+  const current = linePage.value;
+  if (total <= 7) return Array.from({ length: total }, (_, i) => i + 1);
+  const items = [1];
+  const start = Math.max(2, current - 1);
+  const end = Math.min(total - 1, current + 1);
+  if (start > 2) items.push("…");
+  for (let i = start; i <= end; i += 1) items.push(i);
+  if (end < total - 1) items.push("…");
+  items.push(total);
+  return items;
+});
+const linePages = computed(() =>
+  Math.max(1, Math.ceil(lineTotal.value / linePageSize)),
+);
 const editingLineId = ref(null);
 const noteDraft = ref("");
 // 备注标签色：客户线路常常同产品多条，只靠文字仍要逐行读，颜色用来"按组扫"。
@@ -315,30 +341,42 @@ const orderStatusOptions = computed(() =>
 const salesOrderStatusOptions = computed(() =>
   Object.keys(salesOrderStatusCounts.value).sort(),
 );
+// 筛选已下推到服务端（分页后本地过滤只能筛当页，结果是错的）。
+// 这里只保留产品/地区两个前端维度：它们不进 SQL，改完重新请求一次即可。
 const filteredLines = computed(() =>
   lines.value.filter(
     (item) =>
       (!filters.product || item.product_type === filters.product) &&
-      (!filters.region || item.region === filters.region) &&
-      (!filters.status || item.status === filters.status) &&
-      (!filters.noteColor || item.note_color === filters.noteColor) &&
-      // 临期只看"还在生效且 7 天内到期"：已停用/已过期的线路不该混进来干扰续费动作
-      (!filters.expiry ||
-        (item.status === "active" &&
-          daysLeft(item.expires_at) >= 0 &&
-          daysLeft(item.expires_at) <= 7 &&
-          item.expires_at)) &&
-      (!filters.note ||
-        (item.customer_note || "")
-          .toLowerCase()
-          .includes(filters.note.toLowerCase())),
+      (!filters.region || item.region === filters.region),
   ),
 );
-// 颜色筛选条只显示"当前客户实际用到的颜色 + 条数"，避免五个按钮里三个是 0。
+
+// 筛选条件变化 → 回第一页重新拉。状态/标签色/临期/关键词都由后端处理，
+// 不重新请求就会出现"筛了但列表没变、页码还是旧的"。
+let lineFilterTimer;
+watch(
+  () => [filters.status, filters.noteColor, filters.expiry, filters.note],
+  () => {
+    clearTimeout(lineFilterTimer);
+    lineFilterTimer = setTimeout(() => {
+      linePage.value = 1;
+      load();
+    }, 300);
+  },
+);
+
+function goLinePage(next) {
+  const target = Math.min(linePages.value, Math.max(1, next));
+  if (target === linePage.value) return;
+  linePage.value = target;
+  load();
+}
+// 颜色分布用后端给的全量计数（color_counts）。分页后 lines 只有 20 条，
+// 拿当页算出来的数量会随翻页跳动，用户会以为"蓝色线路从 3 条变成 1 条"。
 const lineColorFacets = computed(() =>
   NOTE_COLORS.map((color) => ({
     ...color,
-    count: lines.value.filter((item) => item.note_color === color.value).length,
+    count: lineColorCounts.value[color.value] || 0,
   })).filter((color) => color.count > 0),
 );
 // 续费页与线路页共用 filters，但"可续费"只该露出还在生效的线路：
@@ -590,13 +628,30 @@ async function loadClientBase() {
       page_size: orderPageSize,
       status: orderStatus.value || undefined,
     }),
-    getCustomerLines(),
+    getCustomerLines({
+      page: linePage.value,
+      page_size: linePageSize,
+      status: filters.status || undefined,
+      keyword: filters.note.trim() || undefined,
+      note_color: filters.noteColor || undefined,
+      expiring_days: filters.expiry === "7d" ? 7 : undefined,
+    }),
     getNotifications(),
     getCustomerRenewals(),
     getCustomerMe(),
   ]);
   applyOrderPage(orderResponse.data);
-  lines.value = lineResponse.data;
+  // 兼容两种返回：传了 page 拿到分页对象，销售端等老路径仍是裸数组
+  if (Array.isArray(lineResponse.data)) {
+    lines.value = lineResponse.data;
+    lineTotal.value = lineResponse.data.length;
+  } else {
+    lines.value = lineResponse.data.items || [];
+    lineTotal.value = lineResponse.data.total || 0;
+    lineStatusCounts.value = lineResponse.data.status_counts || {};
+    lineColorCounts.value = lineResponse.data.color_counts || {};
+    if (lineResponse.data.page) linePage.value = lineResponse.data.page;
+  }
   notifications.value = notificationResponse.data;
   renewals.value = renewalResponse.data;
   profile.value = profileResponse.data;
@@ -1645,15 +1700,15 @@ onMounted(load);
                 </option></select
               ><select v-model="filters.status">
                 <option value="">全部状态</option>
+                <!-- 用后端给的全量状态分布：分页后当页可能没有某个状态，
+                     用"当页出现过的"拼下拉会让用户选不到老线路的状态 -->
                 <option
-                  v-for="value in [
-                    ...new Set(lines.map((item) => item.status)),
-                  ]"
+                  v-for="value in lineStatusOptions"
                   :key="value"
                 >
-                  {{ statusText[value] || value }}
+                  {{ statusText[value] || value }}（{{ lineStatusCounts[value] }}）
                 </option></select
-              ><input v-model="filters.note" placeholder="搜索备注" />
+              ><input v-model="filters.note" placeholder="搜索备注 / IP" />
             </div>
             <p v-if="workspace !== 'client'" class="readonly-hint">
               备注与标签色由客户自己维护，销售端只读展示；要改请让客户在客户中心修改，避免双方口径打架。
@@ -1687,17 +1742,24 @@ onMounted(load);
             </div>
             <div v-else class="data-table lines-table">
               <div class="table-head">
-                <span>线路 / IP</span><span>地区 / 产品</span
-                ><span>开通 / 到期</span><span>状态</span><span>备注</span
-                ><span></span>
+                <span class="col-no">#</span><span>线路 / IP</span
+                ><span>地区 / 产品</span><span>开通 / 到期</span
+                ><span>状态</span><span>备注</span><span>操作</span>
               </div>
               <div
                 v-for="line in filteredLines"
                 :key="line.id"
                 class="table-row"
               >
+                <!-- 序号按"全量位置"算：翻到第 2 页应该是 21、22，不是重新从 1 开始 -->
+                <span class="col-no" data-label="序号">{{
+                  (linePage - 1) * linePageSize +
+                  filteredLines.indexOf(line) +
+                  1
+                }}</span>
                 <span data-label="线路 / IP"
-                  ><b>{{ line.line_name }}</b
+                  ><button class="line-name-link" @click="router.push(`${lineBasePath}/${line.id}`)"
+                    ><b>{{ line.line_name }}</b></button
                   ><small>{{ line.ip || "IP 待交付" }}</small></span
                 ><span data-label="地区 / 产品" class="line-region"
                   ><span class="line-region-main"><CountryFlag :code="line.country_code" :size="18" />{{ line.region }}</span
@@ -1756,17 +1818,50 @@ onMounted(load);
                     </template>
                     <template v-else><Pencil :size="11" />添加备注</template>
                   </button>
-                  </span><span class="line-more-cell"
-                  ><button
-                    class="icon-link"
+                  </span>
+                <!-- 操作列：原来只有一个"⋯"，客户不知道里面有什么。
+                     现在把最常用的「详情」「续费」直接摊开，剩下的才收进「更多」。 -->
+                <span data-label="操作" class="line-ops-cell">
+                  <button class="line-op primary" @click.stop="router.push(`${lineBasePath}/${line.id}`)">详情</button>
+                  <button
+                    v-if="line.status !== 'disabled'"
+                    class="line-op"
+                    @click.stop="beginRenew(line)"
+                  >续费</button>
+                  <button
+                    class="line-op more"
                     :class="{ active: lineMenu?.line.id === line.id }"
-                    aria-label="更多选项"
                     :aria-expanded="lineMenu?.line.id === line.id"
                     @click.stop="toggleLineMenu(line, $event)"
-                  >
-                    <MoreHorizontal :size="18" /></button
-                ></span>
-              </div></div
+                  >更多<ChevronDown :size="12" /></button>
+                </span>
+              </div>
+
+              <!-- 翻页条：显示"第几页/共几页"和真实总数，页码可直接点 -->
+              <div v-if="linePages > 1" class="line-pager">
+                <span class="line-pager-info">
+                  共 <b>{{ lineTotal }}</b> 条 · 第 {{ linePage }} / {{ linePages }} 页
+                  <template v-if="filteredLines.length">
+                    （本页 {{ (linePage - 1) * linePageSize + 1 }}–{{ (linePage - 1) * linePageSize + filteredLines.length }}）
+                  </template>
+                </span>
+                <div class="line-pager-btns">
+                  <button type="button" :disabled="linePage <= 1" @click="goLinePage(1)">首页</button>
+                  <button type="button" :disabled="linePage <= 1" @click="goLinePage(linePage - 1)"><ChevronLeft :size="13" /></button>
+                  <template v-for="(item, index) in linePageItems" :key="index">
+                    <span v-if="item === '…'" class="gap">…</span>
+                    <button
+                      v-else
+                      type="button"
+                      :class="{ on: item === linePage }"
+                      @click="goLinePage(item)"
+                    >{{ item }}</button>
+                  </template>
+                  <button type="button" :disabled="linePage >= linePages" @click="goLinePage(linePage + 1)"><ChevronRight :size="13" /></button>
+                  <button type="button" :disabled="linePage >= linePages" @click="goLinePage(linePages)">末页</button>
+                </div>
+              </div>
+            </div
           ></template>
           <template v-else-if="page === 'line'"
             ><section v-if="detail" class="workspace-panel detail-panel">
@@ -3166,11 +3261,9 @@ onMounted(load);
           @click.stop
         >
           <p class="line-menu-title">{{ lineMenu.line.line_name }}</p>
+          <!-- 「详情」「续费」已经摊在行上，菜单里只留低频动作，避免同一件事两个入口 -->
           <button type="button" role="menuitem" @click="openLineDetail(lineMenu.line)">
-            <ChevronRight :size="15" />查看线路详情
-          </button>
-          <button type="button" role="menuitem" @click="renewFromMenu(lineMenu.line)">
-            <RotateCw :size="15" />续费这条线路
+            <ShieldCheck :size="15" />查看交付凭据
           </button>
           <button type="button" role="menuitem" class="line-menu-upgrade" @click="openUpgrade(lineMenu.line)">
             <ArrowUpCircle :size="15" />升级线路
