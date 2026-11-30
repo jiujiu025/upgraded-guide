@@ -72,6 +72,79 @@ def create_backup(vps_id: int, db: Session = Depends(get_db),
     return _backup_view(record)
 
 
+@router.get("/vps/{vps_id}/backup-doctor")
+def backup_doctor(vps_id: int, db: Session = Depends(get_db),
+                  user: User = Depends(require_roles("super_admin"))):
+    """备份前置条件体检：逐项告出"卡在哪一步"，而不是给一句"服务不可用"。
+
+    备份失败的原因归三类，处理方式完全不同，用户不该自己去猜：
+    - 凭据：密文解不开 → 去「中转面板 → 编辑」重新录入密码 / Token；
+    - 连通：连不上 base_url → 查网络、端口、反代路径；
+    - 结构：登录成功但读不到入站或 Xray 模板 → 面板版本/权限问题。
+
+    每项独立 try，一项失败不影响其它项继续跑，方便一次看全。
+    """
+    vps = db.get(TransitVps, vps_id)
+    if vps is None:
+        raise HTTPException(status_code=404, detail="面板不存在")
+
+    report: dict = {
+        "vps_id": vps.id, "vps_name": vps.name, "base_url": vps.base_url,
+        "connect_host": vps.connect_host, "is_enabled": vps.is_enabled,
+        "checks": [],
+    }
+
+    def add(name: str, ok: bool, message: str, hint: str | None = None) -> None:
+        report["checks"].append({"name": name, "ok": ok, "message": message, "hint": hint})
+
+    # 1) 凭据能否解密
+    try:
+        from app.services.transit_service import panel_credentials
+        password, token = panel_credentials(db, vps)
+        if not password and not token:
+            add("凭据", False, "面板没有配置密码或 API Token",
+                "在「中转面板 → 编辑」里补上密码或 Token")
+        else:
+            add("凭据", True, f"解密成功（{'Token' if token else '账号密码'}）")
+    except Exception as exc:  # noqa: BLE001
+        add("凭据", False, f"解密失败：{exc}",
+            "加密密钥可能被改过：重新录入面板密码 / API Token 即可")
+
+    # 2) 连通性与登录
+    client = None
+    try:
+        client = backups._client_for(db, vps)
+        client.login()
+        add("连通性", True, f"登录成功（{vps.base_url}）")
+    except Exception as exc:  # noqa: BLE001
+        add("连通性", False, f"登录失败：{type(exc).__name__}: {exc}",
+            "确认面板地址、端口、反代路径可访问；容器内能否出网")
+        client = None
+
+    # 3) 读入站
+    if client is not None:
+        try:
+            inbounds = client.list_inbounds()
+            add("入站列表", True, f"读到 {len(inbounds)} 条入站")
+        except Exception as exc:  # noqa: BLE001
+            add("入站列表", False, f"读取失败：{exc}", "面板版本差异或登录态失效")
+        # 4) 读 Xray 模板
+        try:
+            template = client.get_xray_template()
+            add("Xray 模板", True,
+                f"读到 {len(template.get('outbounds') or [])} 个出站、"
+                f"{len((template.get('routing') or {}).get('rules') or [])} 条路由")
+        except Exception as exc:  # noqa: BLE001
+            add("Xray 模板", False, f"读取失败：{exc}",
+                "面板「设置」里可能关闭了 Xray 控制；或版本不支持该接口")
+    else:
+        add("入站列表", False, "跳过：连通性未通过")
+        add("Xray 模板", False, "跳过：连通性未通过")
+
+    report["ok"] = all(item["ok"] for item in report["checks"])
+    return report
+
+
 @router.get("/backups")
 def list_backups(
     vps_id: int | None = Query(default=None),

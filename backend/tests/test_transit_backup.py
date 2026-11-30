@@ -311,3 +311,81 @@ def test_rollback_requires_a_rollback_point(api, monkeypatch):
     response = client.post(f"/api/admin/transit/migrations/{backup['id']}/rollback", headers=headers)
     assert response.status_code == 400
     assert "回滚点" in response.json()["detail"]
+
+
+def test_backup_with_broken_credentials_reports_409_not_500(api, monkeypatch):
+    """凭据解不开时必须给"去重新录入密码"，不能是 500「服务暂时不可用」。
+
+    线上现象（2026-11-30）：点「立即备份」直接报服务不可用。
+    根因是 ``panel_credentials`` 抛的 TransitCredentialError 没被 create_backup 接住，
+    一路冒到全局异常处理器，前端只能显示 5xx 的统一兜底文案。
+    换加密密钥、改过机器名、密文被截断都会走到这条路径。
+    """
+    from app.services.transit_credentials import TransitCredentialError
+
+    def explode(*_args, **_kwargs):
+        raise TransitCredentialError("中转机凭据无法解密，请检查加密密钥或重新录入")
+
+    monkeypatch.setattr(transit_backup_service, "panel_credentials", explode)
+
+    client = api["client"]
+    headers = login(client)
+    response = client.post(f"/api/admin/transit/vps/{api['source'].id}/backups", headers=headers)
+
+    assert response.status_code == 409, response.text
+    detail = response.json()["detail"]
+    # 用户需要看到"怎么修"，而不只是一句"不可用"
+    assert "无法解密" in detail
+    assert "重新录入" in detail
+
+
+def test_backup_with_broken_credentials_reports_409_not_500(api, monkeypatch):
+    """凭据解不开时必须给"去重新录入密码"，不能是 500「服务暂时不可用」。
+
+    线上现象（2026-11-30）：点「立即备份」直接报服务不可用。
+    根因是 ``panel_credentials`` 抛的 TransitCredentialError 没被 create_backup 接住，
+    一路冒到全局异常处理器，前端只能显示 5xx 的统一兜底文案。
+    换加密密钥、改过机器名、密文被截断都会走到这条路径。
+    """
+    from app.services.transit_credentials import TransitCredentialError
+
+    def explode(*_args, **_kwargs):
+        raise TransitCredentialError("中转机凭据无法解密，请检查加密密钥或重新录入")
+
+    monkeypatch.setattr(transit_backup_service, "panel_credentials", explode)
+
+    client = api["client"]
+    headers = login(client)
+    response = client.post(f"/api/admin/transit/vps/{api['source'].id}/backups", headers=headers)
+
+    assert response.status_code == 409, response.text
+    detail = response.json()["detail"]
+    # 用户需要看到"怎么修"，而不只是一句"不可用"
+    assert "无法解密" in detail
+    assert "重新录入" in detail
+
+
+def test_backup_doctor_pinpoints_credential_failure(api, monkeypatch):
+    """体检接口要能指出卡在哪一步，而不是只说"备份失败"。
+
+    用户点备份看到"服务不可用"时，最需要知道的是"去重新录密码"还是"查网络"。
+    """
+    from app.services.transit_credentials import TransitCredentialError
+
+    def explode(*_args, **_kwargs):
+        raise TransitCredentialError("中转机凭据无法解密")
+
+    # 诊断接口内部 from ... import panel_credentials，所以打在 transit_service 上
+    monkeypatch.setattr(transit_service, "panel_credentials", explode)
+
+    client = api["client"]
+    headers = login(client)
+    response = client.get(f"/api/admin/transit/vps/{api['source'].id}/backup-doctor", headers=headers)
+    assert response.status_code == 200, response.text
+    report = response.json()
+    assert report["ok"] is False
+    cred = next(item for item in report["checks"] if item["name"] == "凭据")
+    assert cred["ok"] is False
+    assert "解密失败" in cred["message"]
+    # 必须给出可操作的下一步
+    assert "重新录入" in (cred["hint"] or "")

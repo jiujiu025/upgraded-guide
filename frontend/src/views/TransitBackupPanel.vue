@@ -4,11 +4,12 @@
 // 换机器只要把域名解析指到新 IP。
 import { computed, onMounted, reactive, ref } from 'vue'
 import {
-  Archive, ArrowRight, CheckCircle2, CircleAlert, Download, RefreshCw, RotateCcw, Trash2, X,
+  Archive, ArrowRight, CheckCircle2, CircleAlert, Download, RefreshCw, RotateCcw, Stethoscope,
+  Trash2, X,
 } from 'lucide-vue-next'
 import {
-  createTransitBackup, deleteTransitBackup, downloadTransitBackup, getTransitBackups,
-  migrateTransitPanel, restoreTransitBackup, rollbackTransitMigration,
+  checkTransitBackup, createTransitBackup, deleteTransitBackup, downloadTransitBackup,
+  getTransitBackups, migrateTransitPanel, restoreTransitBackup, rollbackTransitMigration,
 } from '../api'
 
 const props = defineProps({
@@ -25,6 +26,10 @@ const notice = ref('')
 const sourceVpsId = ref('')
 const creating = ref(false)
 const busyId = ref(0)
+// 备份失败时最需要知道"卡在哪一步"：凭据要重录、网络要排查、还是面板版本问题。
+// 点「立即备份」失败后自动跑一次体检，把逐项结果摊开给人看，而不是只留一句红字。
+const doctor = ref(null)
+const doctorLoading = ref(false)
 
 // 迁移：把 A 整体搬到 B。必须先预检，且会强制给 B 也备一份（回滚点）
 const migrateOpen = ref(false)
@@ -149,16 +154,33 @@ async function load() {
   }
 }
 
+async function runDoctor(vpsId = Number(sourceVpsId.value)) {
+  if (!vpsId) return
+  doctorLoading.value = true
+  try {
+    const { data } = await checkTransitBackup(vpsId)
+    doctor.value = data
+  } catch (err) {
+    doctor.value = null
+    error.value = err.userMessage || '诊断请求失败'
+  } finally {
+    doctorLoading.value = false
+  }
+}
+
 async function createBackup() {
   if (!sourceVpsId.value) return
   creating.value = true
   error.value = ''
+  doctor.value = null
   try {
     const { data } = await createTransitBackup(Number(sourceVpsId.value))
     flash(`已备份：${data.inbound_count} 条入站，${formatSize(data.size_bytes)}`)
     await load()
   } catch (err) {
     error.value = err.userMessage || '备份失败'
+    // 失败即自动体检：用户不用再点一次才知道原因
+    runDoctor()
   } finally {
     creating.value = false
   }
@@ -261,6 +283,9 @@ onMounted(load)
         <button class="tb-ghost" type="button" :disabled="loading" @click="load">
           <RefreshCw :size="14" />{{ loading ? '加载中…' : '刷新' }}
         </button>
+        <button class="tb-ghost" type="button" :disabled="doctorLoading || !sourceVpsId" @click="runDoctor()">
+          <Stethoscope :size="14" />{{ doctorLoading ? '诊断中…' : '诊断' }}
+        </button>
         <button class="tb-primary" type="button" :disabled="!enabledPanels.length" @click="openMigrate">
           <ArrowRight :size="14" />迁移面板
         </button>
@@ -269,6 +294,25 @@ onMounted(load)
 
     <p v-if="notice" class="tb-notice"><CheckCircle2 :size="14" />{{ notice }}</p>
     <p v-if="error" class="tb-error"><CircleAlert :size="14" />{{ error }}</p>
+
+    <!-- 体检结果：逐项列出凭据 / 连通性 / 入站 / Xray 模板，失败项直接给下一步动作 -->
+    <div v-if="doctor" class="tb-doctor" :data-ok="doctor.ok">
+      <div class="tb-doctor-head">
+        <b>{{ doctor.ok ? '前置检查全部通过' : '备份卡在这一步' }}</b>
+        <span>{{ doctor.vps_name }} · {{ doctor.base_url }}</span>
+        <button type="button" aria-label="关闭诊断结果" @click="doctor = null"><X :size="14" /></button>
+      </div>
+      <ul>
+        <li v-for="item in doctor.checks" :key="item.name" :data-ok="item.ok">
+          <i>{{ item.ok ? '✓' : '✕' }}</i>
+          <div>
+            <b>{{ item.name }}</b>
+            <span>{{ item.message }}</span>
+            <em v-if="!item.ok && item.hint">{{ item.hint }}</em>
+          </div>
+        </li>
+      </ul>
+    </div>
 
     <p v-if="loading" class="tb-empty">正在读取备份记录…</p>
     <p v-else-if="!backups.length" class="tb-empty">
@@ -450,6 +494,25 @@ onMounted(load)
 .tb-ghost:disabled{opacity:.6;cursor:wait}
 .tb-notice{display:flex;align-items:center;gap:7px;margin:0;padding:9px 12px;border:1px solid #c6e4d5;border-radius:6px;background:#e8f5ee;color:#176b58;font-size:12px}
 .tb-error{display:flex;align-items:center;gap:7px;margin:0;padding:9px 12px;border:1px solid #f2cfcf;border-radius:6px;background:#fcecec;color:#a23232;font-size:12px}
+/* 体检面板：只把失败项标红，通过的项安静地打勾，扫一眼就知道要看哪一条 */
+.tb-doctor{border:1px solid #e6cfc9;border-radius:8px;background:#fff9f7;overflow:hidden}
+.tb-doctor[data-ok="true"]{border-color:#cbe4d7;background:#f7fcf9}
+.tb-doctor-head{display:flex;align-items:center;gap:10px;padding:11px 13px;border-bottom:1px solid #f0dcd6;font-size:12px}
+.tb-doctor[data-ok="true"] .tb-doctor-head{border-bottom-color:#dcebe3}
+.tb-doctor-head b{color:#a8341f}
+.tb-doctor[data-ok="true"] .tb-doctor-head b{color:#1c6b4f}
+.tb-doctor-head span{margin-left:auto;color:#8a7a72;font-size:11px;font-variant-numeric:tabular-nums}
+.tb-doctor-head button{display:grid;place-items:center;color:#9a8a82}
+.tb-doctor ul{display:grid;gap:0;margin:0;padding:0;list-style:none}
+.tb-doctor li{display:flex;align-items:flex-start;gap:9px;padding:10px 13px;border-top:1px solid #f3e5e1;font-size:12px}
+.tb-doctor li:first-child{border-top:0}
+.tb-doctor li>i{display:grid;place-items:center;width:17px;height:17px;flex:none;margin-top:1px;border-radius:50%;background:#f8e6e2;color:#a8341f;font-style:normal;font-size:10px;font-weight:700}
+.tb-doctor li[data-ok="true"]>i{background:#e0f2ea;color:#1f6b55}
+.tb-doctor li>div{display:grid;gap:2px;min-width:0}
+.tb-doctor li b{color:#22352e;font-size:11.5px}
+.tb-doctor li span{color:#5f736b;overflow-wrap:anywhere;line-height:1.5}
+.tb-doctor li em{color:#a8341f;font-style:normal;font-size:11px;background:#fdf0ec;padding:3px 7px;border-radius:4px;line-height:1.5}
+.tb-doctor li[data-ok="true"] span{color:#5d756c}
 .tb-empty{margin:20px 0;color:#7c8f86;font-size:12px}
 .tb-table{border:1px solid #dbe5e0;border-radius:8px;background:#fff;overflow:hidden}
 .tb-tr{display:grid;grid-template-columns:150px 150px 130px 80px 120px minmax(0,1fr);gap:10px;align-items:center;padding:10px 14px;border-top:1px solid #eef3f0;font-size:12px}

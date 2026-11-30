@@ -12,7 +12,7 @@
 """
 import csv
 import io
-from datetime import datetime
+from datetime import datetime, timedelta
 
 import pytest
 from fastapi.testclient import TestClient
@@ -123,6 +123,26 @@ def csv_rows(response):
     return list(csv.reader(io.StringIO(text)))
 
 
+def current_month_range() -> dict:
+    """覆盖"此刻"的导出区间。
+
+    ``apply_wallet_delta`` 用的是真实当前时间，而本文件绝大多数用例都在造
+    2026-11 的固定流水。把区间写死成 2026-11 的用例一进入 12 月就查不到数据——
+    2026-12-01 就真的挂过一次。
+
+    注意必须按**上海时区**取日期：导出服务用 ``local_date_of``（见 core/timeutil）
+    把 UTC 时间换算成上海的一天。直接用 UTC 日期时，UTC 16:00 之后（上海已是次日）
+    会算出"上个月"，区间又是一个空范围。
+    """
+    from app.core.timeutil import local_date_of
+    from app.models.base import utcnow
+
+    today = local_date_of(utcnow())
+    first = today.replace(day=1)
+    last = (first + timedelta(days=32)).replace(day=1) - timedelta(days=1)
+    return {"date_from": first.isoformat(), "date_to": last.isoformat()}
+
+
 # --- 格式 -------------------------------------------------------------------
 
 def test_export_is_utf8_bom_csv_with_header(api):
@@ -177,7 +197,7 @@ def test_wallet_export_formats_cents_and_snapshot(api):
         db.close()
 
     rows = csv_rows(api.get("/api/admin/finance/exports/wallet",
-                            params={"date_from": "2026-11-01", "date_to": "2026-11-30"}))
+                            params=current_month_range()))
     record = dict(zip(rows[0], rows[1]))
     assert record["金额(元)"] == "100.00"
     assert record["变动前余额(元)"] == "0.00"
@@ -198,7 +218,7 @@ def test_negative_wallet_amount_keeps_sign(api):
         db.close()
 
     rows = csv_rows(api.get("/api/admin/finance/exports/wallet",
-                            params={"date_from": "2026-11-01", "date_to": "2026-11-30"}))
+                            params=current_month_range()))
     amounts = [dict(zip(rows[0], row))["金额(元)"] for row in rows[1:]]
     assert "-30.00" in amounts
 

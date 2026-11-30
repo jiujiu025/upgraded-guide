@@ -21,6 +21,7 @@ from sqlalchemy.orm import Session
 from app.models import TransitBackup, TransitVps
 from app.models.base import utcnow
 from app.services.log_service import write_log
+from app.services.transit_credentials import TransitCredentialError
 from app.services.transit_service import panel_credentials
 from app.services.xui_client import XuiClient, XuiError
 
@@ -71,12 +72,36 @@ def _client_for(db: Session, vps: TransitVps) -> XuiClient:
 
 
 def create_backup(db: Session, vps: TransitVps, *, actor=None, note: str | None = None) -> TransitBackup:
+    # 这里要接三类异常，缺一类就会变成 500「服务暂时不可用」——用户看不出到底哪里坏了：
+    # 1) XuiError：面板连不上 / 登录失败 / 读不到模板，属于上游问题（502）；
+    # 2) TransitCredentialError：凭据密文解不开（换了加密密钥、改过机器名、密文被截断）。
+    #    这是配置问题不是上游问题，之前漏接就表现为点「立即备份」直接报服务不可用；
+    # 3) 其它网络/解析异常（httpx 超时、JSON 结构不对）也别让它裸奔成 500。
     try:
         with _client_for(db, vps) as client:
             inbounds = client.list_inbounds()
             xray = client.get_xray_template()
+    except TransitCredentialError as exc:
+        raise BackupError(
+            f"面板「{vps.name}」的登录凭据无法解密：{exc}。"
+            "通常是加密密钥（SUPPLIER_SECRET_ENCRYPTION_KEY）被改过，"
+            "请在「中转面板 → 编辑」里重新录入密码 / API Token 后再备份。",
+            code="CREDENTIAL_DECRYPT_FAILED", status=409,
+        ) from exc
     except XuiError as exc:
         raise BackupError(f"读取面板失败：{exc}", code=exc.code, status=502) from exc
+    except (OSError, ValueError) as exc:
+        # OSError 覆盖 httpx 连接/超时（它继承自 Exception 不一定带 status），
+        # ValueError 覆盖 JSON 解析失败。两者都不是"用户填错了"，归 502。
+        raise BackupError(f"读取面板失败：{exc}", code="PANEL_UNREACHABLE", status=502) from exc
+    except Exception as exc:  # noqa: BLE001 — 见下
+        # 最后一道网：面板客户端在版本差异下可能抛出乎意料的异常（属性缺失、
+        # 三方库内部错误）。不接住就会变成 500「服务暂时不可用」，
+        # 而备份失败本身没有副作用（文件还没写），完全可以告诉用户真实原因。
+        logger.exception("backup_failed vps=%s", vps.name)
+        raise BackupError(
+            f"备份失败：{type(exc).__name__}: {exc}", code="BACKUP_FAILED", status=500,
+        ) from exc
 
     payload = {
         "format": FORMAT_VERSION,
