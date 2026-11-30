@@ -8,7 +8,7 @@ import json
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, ConfigDict, Field
-from sqlalchemy import or_, select
+from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session
 
 from app.db import get_db
@@ -325,20 +325,31 @@ def delete_binding(channel_id: int, binding_id: int, db: Session = Depends(get_d
     db.commit()
 
 
-@router.get("/admin/notification-deliveries", response_model=list[DeliveryOut])
+@router.get("/admin/notification-deliveries")
 def list_deliveries(
     channel_id: int | None = Query(default=None),
     status: str | None = Query(default=None, max_length=20),
     limit: int = Query(default=50, ge=1, le=200),
+    page: int | None = Query(default=None, ge=1),
     db: Session = Depends(get_db),
     _: User = Depends(require_roles("super_admin", "admin")),
 ):
-    query = select(NotificationDelivery)
+    """通知投递记录。
+
+    原来只有 ``limit``（默认 50、上限 200）且没有页码：想查三天前的投递，
+    除了改筛选条件没有别的办法。传 ``page`` 返回分页对象，不传维持原数组。
+    """
+    filters = []
     if channel_id is not None:
-        query = query.where(NotificationDelivery.channel_id == channel_id)
+        filters.append(NotificationDelivery.channel_id == channel_id)
     if status:
-        query = query.where(NotificationDelivery.status == status)
-    return list(db.scalars(query.order_by(NotificationDelivery.id.desc()).limit(limit)).all())
+        filters.append(NotificationDelivery.status == status)
+    base = select(NotificationDelivery).where(*filters).order_by(NotificationDelivery.id.desc())
+    if page is None:
+        return list(db.scalars(base.limit(limit)).all())
+    total = db.scalar(select(func.count()).select_from(base.subquery())) or 0
+    rows = db.scalars(base.offset((page - 1) * limit).limit(limit)).all()
+    return {"items": rows, "total": total, "page": page, "page_size": limit}
 
 
 @router.get("/notifications/channels/me", response_model=list[ChannelBindingOut])

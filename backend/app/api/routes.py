@@ -655,14 +655,30 @@ def list_regions(db: Session = Depends(get_db), user: User = Depends(require_rol
     return list(db.scalars(select(Region).where(Region.is_active.is_(True)).order_by(Region.id)).all())
 
 
-@router.get("/lines", response_model=list[LineOut])
-def list_lines(db: Session = Depends(get_db), user: User = Depends(current_user)):
+@router.get("/lines")
+def list_lines(
+    page: int | None = Query(default=None, ge=1),
+    page_size: int = Query(default=20, ge=1, le=200),
+    db: Session = Depends(get_db),
+    user: User = Depends(current_user),
+):
+    """线路列表（无筛选版本）。
+
+    前端已经迁到 /customer/lines 与 /sales/lines，这条留着给脚本和旧集成用。
+    同样保留"不传 page 返回数组"的兼容形态，但补上了分页能力——
+    一个能返回全部线路的接口，迟早会被拿来拉全量。
+    """
     query = select(CustomerLine)
     if user.role == "customer":
         query = query.where(CustomerLine.customer_id == get_customer_profile(db, user).id)
     elif user.role == "sales":
         query = query.where(CustomerLine.customer_id.in_(scoped_customer_ids(db, user)))
-    return list(db.scalars(query.order_by(CustomerLine.expires_at)).all())
+    query = query.order_by(CustomerLine.expires_at, CustomerLine.id)
+    if page is None:
+        return list(db.scalars(query).all())
+    total = db.scalar(select(func.count()).select_from(query.subquery())) or 0
+    rows = db.scalars(query.offset((page - 1) * page_size).limit(page_size)).all()
+    return {"items": rows, "total": total, "page": page, "page_size": page_size}
 
 
 @router.get("/lines/{line_id}", response_model=LineOut)
@@ -793,11 +809,35 @@ def health_check(node_id: int, db: Session = Depends(get_db), user: User = Depen
     return check_node(db, node)
 
 
-@router.get("/notifications", response_model=list[NotificationOut])
-def notifications(db: Session = Depends(get_db), user: User = Depends(current_user)):
+@router.get("/notifications")
+def notifications(
+    page: int | None = Query(default=None, ge=1),
+    page_size: int = Query(default=30, ge=1, le=200),
+    unread_only: bool = Query(default=False),
+    db: Session = Depends(get_db),
+    user: User = Depends(current_user),
+):
+    """通知列表。
+
+    原来 ``limit(100)`` 且没有翻页：第 101 条以前的通知在界面上永远看不到，
+    也没有"还有更多"的提示。传 ``page`` 返回分页对象，不传维持原数组（兼容旧调用方）。
+    """
     if user.role == "customer":
         get_customer_profile(db, user)
-    return list(db.scalars(select(Notification).where(Notification.user_id == user.id).order_by(Notification.created_at.desc()).limit(100)).all())
+    filters = [Notification.user_id == user.id]
+    if unread_only:
+        filters.append(Notification.is_read.is_(False))
+    base = select(Notification).where(*filters).order_by(
+        Notification.created_at.desc(), Notification.id.desc())
+    if page is None:
+        return list(db.scalars(base.limit(100)).all())
+    total = db.scalar(select(func.count()).select_from(base.subquery())) or 0
+    rows = db.scalars(base.offset((page - 1) * page_size).limit(page_size)).all()
+    unread = db.scalar(select(func.count()).select_from(Notification)
+                       .where(Notification.user_id == user.id,
+                              Notification.is_read.is_(False))) or 0
+    return {"items": rows, "total": total, "page": page, "page_size": page_size,
+            "unread": int(unread)}
 
 
 @router.post("/notifications/{notification_id}/read")
@@ -1459,8 +1499,14 @@ def customer_line_note(line_id: int, payload: CustomerLineNoteIn, db: Session = 
         raise
 
 
-@router.get("/customer/renewals", response_model=list[OrderOut])
-def customer_renewals(db: Session = Depends(get_db), user: User = Depends(require_roles("customer"))):
+# 不能留 response_model=list[...]：它会把返回的分页对象按数组序列化，直接丢掉 total/page
+@router.get("/customer/renewals")
+def customer_renewals(
+    page: int | None = Query(default=None, ge=1),
+    page_size: int = Query(default=20, ge=1, le=200),
+    db: Session = Depends(get_db),
+    user: User = Depends(require_roles("customer")),
+):
     customer = get_customer_profile(db, user)
     now = utcnow()
     expiring = db.scalars(select(CustomerLine).where(CustomerLine.customer_id == customer.id, CustomerLine.status == "active", CustomerLine.expires_at >= now, CustomerLine.expires_at <= now + timedelta(days=7))).all()
@@ -1470,7 +1516,16 @@ def customer_renewals(db: Session = Depends(get_db), user: User = Depends(requir
             add_notification(db, user.id, "线路即将到期", f"{marker}，请及时查看续费选项。", "expiration")
     if expiring:
         db.commit()
-    return list(db.scalars(select(Order).where(Order.customer_id == customer.id, Order.order_type == "renewal").order_by(Order.created_at.desc())).all())
+    # 客户侧续费记录同样是全量返回：续费几次没问题，续费几十次之后
+    # 接口会把整段历史吐给前端。分页语义与 /customer/lines 一致。
+    base = select(Order).where(
+        Order.customer_id == customer.id, Order.order_type == "renewal",
+    ).order_by(Order.created_at.desc(), Order.id.desc())
+    if page is None:
+        return list(db.scalars(base).all())
+    total = db.scalar(select(func.count()).select_from(base.subquery())) or 0
+    rows = db.scalars(base.offset((page - 1) * page_size).limit(page_size)).all()
+    return {"items": rows, "total": total, "page": page, "page_size": page_size}
 
 
 def _create_renewal_order(db: Session, actor: User, customer: Customer, line: CustomerLine,
@@ -1784,34 +1839,91 @@ def sales_order_detail(order_id: int, db: Session = Depends(get_db),
     return order
 
 
-@router.get("/sales/lines", response_model=list[CustomerLineOut])
+@router.get("/sales/lines")
 def sales_lines(
     customer_id: int | None = Query(default=None, ge=1),
+    page: int | None = Query(default=None, ge=1),
+    page_size: int = Query(default=20, ge=1, le=200),
+    status: str | None = Query(default=None, max_length=30),
+    keyword: str | None = Query(default=None, max_length=120),
+    note_color: str | None = Query(default=None, pattern="^(blue|amber|green|purple)$"),
+    expiring_days: int | None = Query(default=None, ge=0, le=365),
     db: Session = Depends(get_db),
     user: User = Depends(require_roles("sales")),
 ):
-    """名下客户的线路。带 customer_id 时只返回该客户，越界 404。"""
+    """名下客户的线路。带 customer_id 时只返回该客户，越界 404。
+
+    与 /customer/lines 同一套语义：不传 ``page`` 返回裸数组（销售端老路径），
+    传了才返回分页对象。销售名下客户一多，全量返回给前端等于每次刷新都拉几千行，
+    而且前端没有页码可显示。
+    """
     # scoped_customer_ids 返回的是子查询，要先取出 id 集合才能做成员判断
     visible_ids = set(db.scalars(scoped_customer_ids(db, user)).all())
-    query = select(CustomerLine).where(CustomerLine.customer_id.in_(visible_ids))
+    filters = [CustomerLine.customer_id.in_(visible_ids)]
     if customer_id:
         if customer_id not in visible_ids:
             raise HTTPException(status_code=404, detail="客户不存在或无权访问")
-        query = query.where(CustomerLine.customer_id == customer_id)
-    lines = db.scalars(query.order_by(CustomerLine.expires_at.asc())).all()
+        filters.append(CustomerLine.customer_id == customer_id)
+    if status:
+        filters.append(CustomerLine.status == status)
+    if note_color:
+        filters.append(CustomerLine.note_color == note_color)
+    if keyword and keyword.strip():
+        like = f"%{keyword.strip()}%"
+        filters.append(or_(CustomerLine.customer_note.ilike(like),
+                           CustomerLine.static_ip.ilike(like)))
+    if expiring_days is not None:
+        filters.append(CustomerLine.expires_at.is_not(None))
+        filters.append(CustomerLine.expires_at <= utcnow() + timedelta(days=expiring_days))
+
+    query = select(CustomerLine).where(*filters).order_by(
+        CustomerLine.expires_at.asc(), CustomerLine.id.asc())
     cache: dict = {}
-    return [customer_line_payload(db, line, cache) for line in lines]
+    if page is None:
+        return [customer_line_payload(db, line, cache) for line in db.scalars(query).all()]
+
+    total = db.scalar(select(func.count()).select_from(query.subquery())) or 0
+    rows = db.scalars(query.offset((page - 1) * page_size).limit(page_size)).all()
+    counts = db.execute(
+        select(CustomerLine.status, func.count())
+        .where(CustomerLine.customer_id.in_(visible_ids))
+        .group_by(CustomerLine.status)
+    ).all()
+    color_rows = db.execute(
+        select(CustomerLine.note_color, func.count())
+        .where(CustomerLine.customer_id.in_(visible_ids), CustomerLine.note_color.is_not(None))
+        .group_by(CustomerLine.note_color)
+    ).all()
+    return {
+        "items": [customer_line_payload(db, line, cache) for line in rows],
+        "total": total, "page": page, "page_size": page_size,
+        "status_counts": {status_: int(count) for status_, count in counts},
+        "color_counts": {color: int(count) for color, count in color_rows},
+    }
 
 
-@router.get("/sales/renewals", response_model=list[OrderOut])
-def sales_renewals(db: Session = Depends(get_db), user: User = Depends(require_roles("sales"))):
-    """名下客户的续费订单，按创建时间倒序。"""
-    return list(db.scalars(
-        select(Order)
-        .where(Order.customer_id.in_(scoped_customer_ids(db, user)), Order.order_type == "renewal")
-        .order_by(Order.created_at.desc())
-        .limit(200)
-    ).all())
+@router.get("/sales/renewals")
+def sales_renewals(
+    page: int | None = Query(default=None, ge=1),
+    page_size: int = Query(default=20, ge=1, le=200),
+    db: Session = Depends(get_db),
+    user: User = Depends(require_roles("sales")),
+):
+    """名下客户的续费订单，按创建时间倒序。
+
+    原来是 ``limit(200)`` 静默截断：复核第 201 笔续费时界面上根本没有它，
+    也没有任何"已截断"的提示。现在不传 page 仍返回数组（兼容老调用方），
+    传了则返回分页对象，页码和总数都是真的。
+    """
+    base = select(Order).where(
+        Order.customer_id.in_(scoped_customer_ids(db, user)),
+        Order.order_type == "renewal",
+    ).order_by(Order.created_at.desc(), Order.id.desc())
+    if page is None:
+        return list(db.scalars(base).all())
+    total = db.scalar(select(func.count()).select_from(base.subquery())) or 0
+    rows = db.scalars(base.offset((page - 1) * page_size).limit(page_size)).all()
+    return {"items": rows, "total": total, "page": page, "page_size": page_size}
 
 
 @router.post("/sales/lines/{line_id}/renew", response_model=OrderOut)

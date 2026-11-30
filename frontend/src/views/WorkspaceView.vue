@@ -641,17 +641,7 @@ async function loadClientBase() {
     getCustomerMe(),
   ]);
   applyOrderPage(orderResponse.data);
-  // 兼容两种返回：传了 page 拿到分页对象，销售端等老路径仍是裸数组
-  if (Array.isArray(lineResponse.data)) {
-    lines.value = lineResponse.data;
-    lineTotal.value = lineResponse.data.length;
-  } else {
-    lines.value = lineResponse.data.items || [];
-    lineTotal.value = lineResponse.data.total || 0;
-    lineStatusCounts.value = lineResponse.data.status_counts || {};
-    lineColorCounts.value = lineResponse.data.color_counts || {};
-    if (lineResponse.data.page) linePage.value = lineResponse.data.page;
-  }
+  applyLinePage(lineResponse.data);
   notifications.value = notificationResponse.data;
   renewals.value = renewalResponse.data;
   profile.value = profileResponse.data;
@@ -669,16 +659,37 @@ async function loadSalesBase() {
         page_size: orderPageSize,
         status: orderStatus.value || undefined,
       }),
-      getSalesLines(),
+      getSalesLines({
+        page: linePage.value,
+        page_size: linePageSize,
+        status: filters.status || undefined,
+        keyword: filters.note.trim() || undefined,
+        note_color: filters.noteColor || undefined,
+        expiring_days: filters.expiry === "7d" ? 7 : undefined,
+      }),
       getNotifications(),
       getSalesRenewals(),
       getSalesCustomers(),
     ]);
   applyOrderPage(orderResponse.data);
-  lines.value = lineResponse.data;
+  applyLinePage(lineResponse.data);
   notifications.value = notificationResponse.data;
   renewals.value = renewalResponse.data;
   salesCustomers.value = customerResponse.data;
+}
+
+// 线路列表两种形态统一处理：分页对象或裸数组（后端未升级/老调用方）
+function applyLinePage(payload) {
+  if (Array.isArray(payload)) {
+    lines.value = payload;
+    lineTotal.value = payload.length;
+    return;
+  }
+  lines.value = payload.items || [];
+  lineTotal.value = payload.total || 0;
+  lineStatusCounts.value = payload.status_counts || {};
+  lineColorCounts.value = payload.color_counts || {};
+  if (payload.page) linePage.value = payload.page;
 }
 
 // 三个角色共用一套分页状态：同一时刻只渲染一个工作台，所以订单状态筛选

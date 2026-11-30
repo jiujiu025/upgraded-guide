@@ -271,3 +271,24 @@ def test_customer_lines_pagination_is_backward_compatible(api):
     assert body["page"] == 1 and body["page_size"] == 10
     assert body["total"] >= 1
     assert "status_counts" in body and "color_counts" in body
+
+
+def test_renewals_pagination_not_squashed_by_response_model(api):
+    """分页接口不能带 response_model=list[...]。
+
+    带上的话 FastAPI 会按数组校验返回值，分页对象要么被转成空数组要么直接 500，
+    而且报错发生在响应阶段，调用方只看到"没有数据"——很难定位。
+    这里同时验证"不传 page 仍是数组"的兼容形态。
+    """
+    headers = _headers(api)
+
+    legacy = api.get("/api/customer/renewals", headers=headers)
+    assert legacy.status_code == 200
+    assert isinstance(legacy.json(), list)
+
+    paged = api.get("/api/customer/renewals", params={"page": 1, "page_size": 10}, headers=headers)
+    assert paged.status_code == 200, paged.text
+    body = paged.json()
+    assert isinstance(body, dict)
+    assert body["page"] == 1 and body["page_size"] == 10
+    assert "total" in body and "items" in body
