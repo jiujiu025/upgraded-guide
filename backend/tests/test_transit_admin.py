@@ -291,3 +291,105 @@ def test_retry_all_reports_each_order_result(api):
     first = next(item for item in body["results"] if item["order_id"] == order.id)
     assert first["ok"] is False
     assert "中转机" in first["error"] or "中转" in first["error"]
+
+
+# ---------------------------------------------------------------- 批量改国家映射
+def test_bulk_routes_by_continent_creates_and_updates(api):
+    """按大洲批量改：一次请求把所有亚洲国家指到一台面板。
+
+    运营的真实动作是「东南亚这批统一指到 HK-01」，逐个国家 PUT 三十多次不现实。
+    """
+    client, db, _ = api
+    headers = login(client)
+    db.add(TransitVps(name="HK-01", group_code="hk", base_url="https://hk.example.com/x",
+                      username="admin", connect_host="9.9.9.9", port_start=52000,
+                      port_end=52999, max_inbounds=200, is_enabled=True))
+    db.add_all([Region(name="日本", country_code="JP"), Region(name="越南", country_code="VN")])
+    db.commit()
+    vps = db.scalar(select(TransitVps).where(TransitVps.name == "HK-01"))
+
+    response = client.post("/api/admin/transit/routes/bulk",
+                           json={"group_code": "hk", "pinned_vps_id": vps.id,
+                                 "continent": "asia"}, headers=headers)
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["changed"] >= 2
+    assert "JP" in body["countries"] and "VN" in body["countries"]
+
+    routes = {item["country_code"]: item for item in
+              client.get("/api/admin/transit/routes", headers=headers).json()}
+    assert routes["JP"]["pinned_vps_id"] == vps.id
+    assert routes["JP"]["group_code"] == "hk"
+    # 已有记录的国家（种子里的 US）不在亚洲范围，不该被动到
+    assert routes["US"]["group_code"] == "us"
+
+
+def test_bulk_routes_prefers_ticked_countries_over_continent(api):
+    """勾了具体国家就以勾选为准，允许跨洲挑几个一起改。"""
+    client, db, _ = api
+    headers = login(client)
+    db.add(TransitVps(name="US-01", group_code="us", base_url="https://us.example.com/x",
+                      username="admin", connect_host="8.8.8.8", port_start=52000,
+                      port_end=52999, max_inbounds=200, is_enabled=True))
+    db.commit()
+    vps = db.scalar(select(TransitVps).where(TransitVps.name == "US-01"))
+
+    response = client.post("/api/admin/transit/routes/bulk",
+                           json={"group_code": "us", "pinned_vps_id": vps.id,
+                                 "continent": "asia", "country_codes": ["GB", "DE"]},
+                           headers=headers)
+    assert response.status_code == 200, response.text
+    assert set(response.json()["countries"]) == {"GB", "DE"}
+
+
+def test_bulk_routes_rejects_panel_from_other_group(api):
+    """批量接口不能成为绕过"面板必须属于同组"校验的后门。"""
+    client, db, _ = api
+    headers = login(client)
+    db.add(TransitVps(name="HK-02", group_code="hk", base_url="https://hk2.example.com/x",
+                      username="admin", connect_host="7.7.7.7", port_start=52000,
+                      port_end=52999, max_inbounds=200, is_enabled=True))
+    db.commit()
+    vps = db.scalar(select(TransitVps).where(TransitVps.name == "HK-02"))
+
+    response = client.post("/api/admin/transit/routes/bulk",
+                           json={"group_code": "us", "pinned_vps_id": vps.id,
+                                 "country_codes": ["US"]}, headers=headers)
+    assert response.status_code == 422
+    assert "不一致" in response.json()["detail"]
+
+
+def test_bulk_routes_requires_a_selection(api):
+    client, _db, _ = api
+    headers = login(client)
+    response = client.post("/api/admin/transit/routes/bulk",
+                           json={"group_code": "us"}, headers=headers)
+    assert response.status_code == 422
+    assert "没有选中" in response.json()["detail"]
+
+
+def test_pin_vps_derives_group_and_rejects_disabled_panel(api):
+    """一键指定到某台面板：组从面板推导；停用面板要拒绝，否则订单会全卡住。"""
+    client, db, _ = api
+    headers = login(client)
+    db.add(TransitVps(name="HK-03", group_code="hk", base_url="https://hk3.example.com/x",
+                      username="admin", connect_host="6.6.6.6", port_start=52000,
+                      port_end=52999, max_inbounds=200, is_enabled=True))
+    db.add(TransitVps(name="HK-04", group_code="hk", base_url="https://hk4.example.com/x",
+                      username="admin", connect_host="5.5.5.5", port_start=52000,
+                      port_end=52999, max_inbounds=200, is_enabled=False))
+    db.commit()
+    ok_vps = db.scalar(select(TransitVps).where(TransitVps.name == "HK-03"))
+    off_vps = db.scalar(select(TransitVps).where(TransitVps.name == "HK-04"))
+
+    response = client.post("/api/admin/transit/routes/pin-vps",
+                           json={"pinned_vps_id": ok_vps.id, "country_codes": ["US"]},
+                           headers=headers)
+    assert response.status_code == 200, response.text
+    assert response.json()["group_code"] == "hk"
+
+    denied = client.post("/api/admin/transit/routes/pin-vps",
+                         json={"pinned_vps_id": off_vps.id, "country_codes": ["US"]},
+                         headers=headers)
+    assert denied.status_code == 422
+    assert "停用" in denied.json()["detail"]

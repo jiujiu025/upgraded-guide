@@ -4,11 +4,12 @@
 // 所以这里第一件事是"能不能连上"，而不是先让客户买到一张配不出线路的单。
 import { computed, onMounted, reactive, ref } from 'vue'
 import {
-  CheckCircle2, CircleAlert, Plus, RefreshCw, Server, X,
+  CheckCircle2, CircleAlert, Layers, Plus, RefreshCw, Server, X,
 } from 'lucide-vue-next'
 import {
-  createTransitPanel, getTransitPanels, getTransitProvisions, getTransitRoutes, getTransitSummary,
-  retryAllTransit, retryTransitOrder, saveTransitRoute, testTransitPanel, updateTransitPanel,
+  bulkUpdateTransitRoutes, createTransitPanel, getTransitPanels, getTransitProvisions,
+  getTransitRoutes, getTransitSummary, pinCountriesToVps, retryAllTransit, retryTransitOrder,
+  saveTransitRoute, testTransitPanel, updateTransitPanel,
 } from '../api'
 import TransitBackupPanel from './TransitBackupPanel.vue'
 
@@ -249,19 +250,38 @@ async function loadRoutes() {
 const routeFilter = ref('')
 const routeKeyword = ref('')
 
-const routeGroups = computed(() => {
-  const groups = new Map()
+// 大洲（后端 continent_of 的取值）。运营说"东南亚那一批"，指的是洲不是组代码，
+// 所以批量改映射的主入口按洲分，而不是按 group_code 分。
+const CONTINENT_LABELS = {
+  asia: '亚洲', europe: '欧洲', north_america: '北美洲', south_america: '南美洲',
+  middle_east: '中东', oceania: '大洋洲', africa: '非洲', other: '其他',
+}
+const CONTINENT_ORDER = ['asia', 'europe', 'north_america', 'south_america', 'middle_east', 'oceania', 'africa', 'other']
+
+// 批量操作：选中的国家代码集合 + 目标面板。默认空选，避免误点一次改掉全部。
+const bulkOpen = ref(false)
+const bulkSelected = ref(new Set())
+const bulkPanelId = ref('')
+const bulkSaving = ref(false)
+const bulkContinent = ref('')
+
+// 按大洲分组的国家清单：每组带已选数，用于"整组勾上"和"还差几个"的提示
+const continentGroups = computed(() => {
+  const buckets = new Map()
   for (const route of routes.value) {
-    const key = route.group_code
-    groups.set(key, (groups.get(key) || 0) + 1)
+    const key = route.continent || 'other'
+    if (!buckets.has(key)) buckets.set(key, [])
+    buckets.get(key).push(route)
   }
-  return [...groups.entries()].sort().map(([code, count]) => ({ code, count }))
+  return CONTINENT_ORDER
+    .filter((key) => buckets.has(key))
+    .map((key) => ({ key, label: CONTINENT_LABELS[key] || key, items: buckets.get(key) }))
 })
 
 const filteredRoutes = computed(() => {
   const keyword = routeKeyword.value.trim().toUpperCase()
   return routes.value.filter((route) => {
-    if (routeFilter.value && route.group_code !== routeFilter.value) return false
+    if (routeFilter.value && (route.continent || 'other') !== routeFilter.value) return false
     if (keyword && !route.country_code.includes(keyword)) return false
     return true
   })
@@ -306,6 +326,92 @@ async function changeRoute(route, groupCode) {
 
 async function changePinnedPanel(route, value) {
   await saveRoute(route, { pinned_vps_id: value ? Number(value) : null })
+}
+
+// ---- 批量改映射 ----
+function toggleCountry(code) {
+  const next = new Set(bulkSelected.value)
+  if (next.has(code)) next.delete(code)
+  else next.add(code)
+  bulkSelected.value = next
+}
+
+function selectContinent(key, on) {
+  const next = new Set(bulkSelected.value)
+  const group = continentGroups.value.find((item) => item.key === key)
+  for (const route of group?.items || []) {
+    if (on) next.add(route.country_code)
+    else next.delete(route.country_code)
+  }
+  bulkSelected.value = next
+}
+
+function clearSelection() {
+  bulkSelected.value = new Set()
+}
+
+// 只用启用中的面板：停用的接不了新单，指过去只会让订单全部卡在待配中转
+const bulkPanelOptions = computed(() => panels.value.filter((panel) => panel.is_enabled))
+
+async function applyBulk() {
+  if (!bulkSelected.value.size) {
+    error.value = '先勾选要改的国家（或整组勾上）'
+    return
+  }
+  if (!bulkPanelId.value) {
+    error.value = '先选一个目标面板'
+    return
+  }
+  const panel = panels.value.find((item) => item.id === Number(bulkPanelId.value))
+  if (!panel) {
+    error.value = '目标面板不存在，请刷新后重试'
+    return
+  }
+  bulkSaving.value = true
+  error.value = ''
+  try {
+    const { data } = await pinCountriesToVps({
+      pinned_vps_id: Number(bulkPanelId.value),
+      country_codes: [...bulkSelected.value],
+    })
+    flash(`已把 ${data.changed} 个国家指到 ${data.pinned_vps_name}（${data.group_code} 组）`)
+    bulkSelected.value = new Set()
+    await loadRoutes()
+  } catch (err) {
+    error.value = err.userMessage || '批量修改失败'
+  } finally {
+    bulkSaving.value = false
+  }
+}
+
+// 整组设为"走某组、不点名"：想撤销点名、回到组内自动挑机时用
+async function clearBulkPinned() {
+  if (!bulkSelected.value.size) {
+    error.value = '先勾选要改的国家（或整组勾上）'
+    return
+  }
+  if (!bulkPanelId.value) {
+    error.value = '先选一个目标组（用面板推导）'
+    return
+  }
+  const panel = panels.value.find((item) => item.id === Number(bulkPanelId.value))
+  if (!panel) return
+  bulkSaving.value = true
+  error.value = ''
+  try {
+    const { data } = await bulkUpdateTransitRoutes({
+      group_code: panel.group_code,
+      pinned_vps_id: null,
+      country_codes: [...bulkSelected.value],
+    })
+    flash(`已把 ${data.changed} 个国家改为 ${data.group_code} 组内自动挑机（取消点名）`)
+    bulkSelected.value = new Set()
+    await loadRoutes()
+  } catch (err) {
+    error.value = err.userMessage || '批量修改失败'
+  } finally {
+    bulkSaving.value = false
+  }
 }
 
 // 自动重试的快照：让人一眼看出"这张单会不会自己好、什么时候好"。
@@ -506,16 +612,77 @@ onMounted(loadPanels)
 
       <div class="tp-route-filter">
         <div class="tp-route-chips">
+          <!-- 按大洲分：运营口中的"东南亚/北美"就是大洲，不是组代码 -->
           <button type="button" :class="{ active: !routeFilter }" @click="routeFilter = ''">
             全部 <b>{{ routes.length }}</b>
           </button>
           <button
-            v-for="group in routeGroups" :key="group.code" type="button"
-            :class="{ active: routeFilter === group.code }" @click="routeFilter = group.code"
-          >{{ group.code }} <b>{{ group.count }}</b></button>
+            v-for="group in continentGroups" :key="group.key" type="button"
+            :class="{ active: routeFilter === group.key }" @click="routeFilter = routeFilter === group.key ? '' : group.key"
+          >{{ group.label }} <b>{{ group.items.length }}</b></button>
         </div>
         <input v-model.trim="routeKeyword" class="tp-route-search" placeholder="按国家代码筛选，如 VN" maxlength="3" />
       </div>
+
+      <!-- 批量改映射：先按大洲整组勾上，再剔掉个别国家，最后一键指到某台面板 -->
+      <section class="tp-bulk" :data-open="bulkOpen">
+        <button class="tp-bulk-head" type="button" @click="bulkOpen = !bulkOpen">
+          <Layers :size="15" />
+          <b>批量改映射</b>
+          <span v-if="bulkSelected.size" class="tp-bulk-count">已选 {{ bulkSelected.size }} 个国家</span>
+          <span v-else>按大洲整组勾选，或逐个点选，然后一键指到指定面板</span>
+          <em>{{ bulkOpen ? '收起' : '展开' }}</em>
+        </button>
+
+        <div v-if="bulkOpen" class="tp-bulk-body">
+          <div class="tp-bulk-groups">
+            <div v-for="group in continentGroups" :key="group.key" class="tp-bulk-group">
+              <div class="tp-bulk-group-head">
+                <b>{{ group.label }}</b>
+                <button type="button" @click="selectContinent(group.key, true)">全选</button>
+                <button type="button" @click="selectContinent(group.key, false)">清空</button>
+              </div>
+              <div class="tp-bulk-countries">
+                <button
+                  v-for="route in group.items" :key="route.country_code"
+                  type="button"
+                  class="tp-bulk-country"
+                  :class="{ on: bulkSelected.has(route.country_code) }"
+                  @click="toggleCountry(route.country_code)"
+                >{{ route.country_code }}</button>
+              </div>
+            </div>
+            <p v-if="!continentGroups.length" class="tp-empty">还没有国家映射记录。</p>
+          </div>
+
+          <div class="tp-bulk-actions">
+            <label>
+              <span>目标面板</span>
+              <select v-model="bulkPanelId">
+                <option value="">选择面板</option>
+                <option v-for="panel in bulkPanelOptions" :key="panel.id" :value="String(panel.id)">
+                  {{ panel.name }}（{{ panel.group_code }} 组）
+                </option>
+              </select>
+            </label>
+            <div class="tp-bulk-buttons">
+              <button class="tp-primary" type="button" :disabled="bulkSaving || !bulkSelected.size || !bulkPanelId" @click="applyBulk">
+                {{ bulkSaving ? '处理中…' : `指定这 ${bulkSelected.size} 个国家到该面板` }}
+              </button>
+              <button class="tp-ghost" type="button" :disabled="bulkSaving || !bulkSelected.size || !bulkPanelId" @click="clearBulkPinned">
+                改为组内自动挑机
+              </button>
+              <button class="tp-ghost" type="button" :disabled="bulkSaving || !bulkSelected.size" @click="clearSelection">
+                清空选择
+              </button>
+            </div>
+            <p class="tp-bulk-hint">
+              指定面板后只用那一台：它停用或满了，订单会停在待配中转，不会偷换机器。
+              想恢复自动分配，用「改为组内自动挑机」。
+            </p>
+          </div>
+        </div>
+      </section>
 
       <p v-if="routesLoading" class="tp-empty">正在读取国家映射…</p>
       <p v-else-if="!filteredRoutes.length" class="tp-empty">没有符合条件国家。</p>
@@ -717,6 +884,33 @@ onMounted(loadPanels)
 .tp-route-chips button{display:inline-flex;align-items:center;gap:6px;min-height:28px;padding:0 10px;border:1px solid #dfe8e3;border-radius:99px;background:#fff;color:#5f7469;font-size:11px;font-weight:600}
 .tp-route-chips button b{font-size:10px;color:#93a49c}
 .tp-route-chips button.active{border-color:#9fd3ba;background:#eaf7f0;color:#176b58}
+/* 批量改映射：折叠区默认收起，避免把常用的一行行改映射挤出首屏 */
+.tp-bulk{margin:0 0 14px;border:1px solid #dbe6e0;border-radius:8px;background:#fbfdfc;overflow:hidden}
+.tp-bulk[data-open="true"]{border-color:#bfdccc}
+.tp-bulk-head{display:flex;align-items:center;gap:9px;width:100%;padding:11px 14px;border:0;background:none;color:#2c4338;text-align:left;font-family:inherit;font-size:12px;cursor:pointer}
+.tp-bulk-head b{font-size:12.5px}
+.tp-bulk-head span{color:#7d8f87;font-size:11px;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.tp-bulk-head .tp-bulk-count{padding:2px 7px;border-radius:99px;background:#e7f4ee;color:#176b58;font-weight:650;flex:none}
+.tp-bulk-head em{margin-left:auto;font-style:normal;color:#3c7f74;font-size:11px;white-space:nowrap}
+.tp-bulk-body{display:grid;grid-template-columns:minmax(0,1fr) 292px;gap:16px;padding:0 14px 14px;border-top:1px solid #e7efeb}
+.tp-bulk-groups{display:grid;gap:11px;padding-top:12px;align-content:start;max-height:340px;overflow:auto}
+.tp-bulk-group{display:grid;gap:6px}
+.tp-bulk-group-head{display:flex;align-items:center;gap:8px}
+.tp-bulk-group-head b{font-size:11px;color:#3f5a4f}
+.tp-bulk-group-head button{padding:1px 6px;border:1px solid #dbe6e0;border-radius:4px;background:#fff;color:#50746a;font-size:10px;font-family:inherit;cursor:pointer}
+.tp-bulk-group-head button:hover{border-color:#9ec9b8;color:#176b58}
+.tp-bulk-countries{display:flex;flex-wrap:wrap;gap:5px}
+.tp-bulk-country{min-width:42px;padding:3px 7px;border:1px solid #dfe8e3;border-radius:5px;background:#fff;color:#5f7469;font-size:11px;font-weight:600;font-variant-numeric:tabular-nums;font-family:inherit;cursor:pointer;transition:border-color .14s,background .14s}
+.tp-bulk-country:hover{border-color:#9ec9b8}
+.tp-bulk-country.on{border-color:#227f70;background:#e9f7f1;color:#14584b;box-shadow:inset 0 0 0 1px #227f70}
+.tp-bulk-actions{display:grid;gap:10px;align-content:start;padding-top:12px}
+.tp-bulk-actions label{display:grid;gap:5px}
+.tp-bulk-actions label>span{font-size:11px;color:#5f7469}
+.tp-bulk-actions select{height:34px;padding:0 9px;border:1px solid #d6e1db;border-radius:6px;background:#fff;color:#22352e;font-family:inherit;font-size:12px}
+.tp-bulk-buttons{display:grid;gap:7px}
+.tp-bulk-buttons .tp-primary,.tp-bulk-buttons .tp-ghost{min-height:34px;justify-content:center}
+.tp-bulk-hint{margin:0;color:#8a9a92;font-size:10px;line-height:1.6}
+@media(max-width:900px){.tp-bulk-body{grid-template-columns:1fr}.tp-bulk-groups{max-height:none}}
 .tp-route-chips button.active b{color:#176b58}
 .tp-route-search{min-height:28px;width:120px;margin-left:auto;padding:0 9px;border:1px solid #d3e0d9;border-radius:5px;font-size:11px;text-transform:uppercase}
 .tp-route-warn{display:block;margin-top:4px;color:#a23232;font-size:10px}

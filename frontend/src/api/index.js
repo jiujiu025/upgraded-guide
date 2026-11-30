@@ -380,6 +380,10 @@ export const updateTransitPanel = (id, payload) => client.patch(`/admin/transit/
 // 只读检测：登录 + 列入站 + 读 Xray 模板，不改配置
 export const testTransitPanel = (id) => client.post(`/admin/transit/vps/${id}/test`)
 export const getTransitRoutes = () => client.get('/admin/transit/routes')
+// 批量改国家映射：按大洲整批或勾选国家，一次事务写完
+export const bulkUpdateTransitRoutes = (payload) => client.post('/admin/transit/routes/bulk', payload)
+// 一键把所有选中（按大洲/勾选）的国家点名到某一台面板
+export const pinCountriesToVps = (payload) => client.post('/admin/transit/routes/pin-vps', payload)
 export const saveTransitRoute = (countryCode, payload) =>
   client.put(`/admin/transit/routes/${encodeURIComponent(countryCode)}`, payload)
 export const getTransitProvisions = (params = {}) => client.get('/admin/transit/provisions', { params })

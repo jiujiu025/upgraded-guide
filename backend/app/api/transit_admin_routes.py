@@ -18,7 +18,9 @@ from sqlalchemy.orm import Session
 
 from app.api.deps import require_roles
 from app.db import get_db
-from app.models import CustomerLine, Order, TransitProvision, TransitRoute, TransitVps, User
+from app.models import (
+    CustomerLine, Order, Region, TransitProvision, TransitRoute, TransitVps, User,
+)
 from app.services.audit_service import write_audit
 from app.services.procurement_service import deliver_pending_transit
 from app.services.settings_service import auto_procurement_enabled
@@ -94,6 +96,41 @@ class TransitRouteIn(BaseModel):
     pinned_vps_id: int | None = None
     is_enabled: bool = True
     note: str | None = Field(default=None, max_length=200)
+
+
+class TransitRouteBulkIn(BaseModel):
+    """按大洲 / 区域批量改映射。
+
+    运营的真实动作是"把这批东南亚国家统一指到 HK-01"，一个个国家改 30 多次不现实。
+    两种选法可以叠加（先按大洲缩小、再手工剔掉几个），最终取交集：
+    - ``continent``：按大洲整批选（asia / europe / north_america ...）；
+    - ``country_codes``：手工点选的国家代码，覆盖 continent 的结果。
+    ``pinned_vps_id`` 为 None 表示"取消点名"，回到组内自动挑机。
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    group_code: str = Field(min_length=1, max_length=20)
+    pinned_vps_id: int | None = None
+    is_enabled: bool = True
+    continent: str | None = Field(default=None, max_length=30)
+    country_codes: list[str] = Field(default_factory=list, max_length=300)
+    # 只对当前已存在的映射生效？默认 False 表示"选到的国家没有映射就补一条"，
+    # 否则运营还要先去新建国家才能批量改，多一步且容易漏。
+    only_existing: bool = False
+
+
+class TransitRoutePinnedIn(BaseModel):
+    """一键把所有国家指到某一台面板（按大洲范围）。
+
+    与 bulk 的区别：这里锁死"必须点名到这台"，不允许不指定，避免误操作变成"取消钉机"。
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    pinned_vps_id: int = Field(gt=0)
+    continent: str | None = Field(default=None, max_length=30)
+    country_codes: list[str] = Field(default_factory=list, max_length=300)
 
 
 def _vps_view(vps: TransitVps, used_inbounds: int = 0) -> dict:
@@ -269,8 +306,12 @@ def list_transit_routes(db: Session = Depends(get_db),
     db.commit()
     rows = db.scalars(select(TransitRoute).order_by(TransitRoute.group_code, TransitRoute.country_code)).all()
     machines = {item.id: item for item in db.scalars(select(TransitVps)).all()}
+    from app.data.site_catalog import continent_of
+
     return [
         {"country_code": item.country_code, "group_code": item.group_code,
+         # 大洲给前端按区批量选：运营说"东南亚那一批"，指的是洲不是组代码
+         "continent": continent_of(item.country_code),
          "pinned_vps_id": item.pinned_vps_id,
          # 面板被删/改名后要能看出映射挂在哪台，所以带上名字而不是只有 id
          "pinned_vps_name": machines[item.pinned_vps_id].name if item.pinned_vps_id in machines else None,
@@ -278,6 +319,148 @@ def list_transit_routes(db: Session = Depends(get_db),
          "is_enabled": item.is_enabled, "note": item.note}
         for item in rows
     ]
+
+
+@router.post("/transit/routes/bulk")
+def bulk_update_transit_routes(payload: TransitRouteBulkIn, db: Session = Depends(get_db),
+                               user: User = Depends(require_roles("super_admin", "admin"))):
+    """按大洲 / 手工选中国家批量改映射，一次请求改完。
+
+    为什么要有这个：运营的真实动作是「把东南亚这一批统一指到 HK-01」，
+    逐个国家 PUT 三十多次不现实，中途失败还会留下半套配置。这里一次事务写完，
+    要么全成要么全不动。
+
+    两个校验点与单条 PUT 保持一致（否则批量接口会变成绕过校验的后门）：
+    - 指定的面板必须存在；
+    - 面板的 group_code 必须与目标组一致，否则等于绕过区域映射。
+    """
+    pinned = None
+    if payload.pinned_vps_id is not None:
+        pinned = db.get(TransitVps, payload.pinned_vps_id)
+        if pinned is None:
+            raise HTTPException(status_code=404, detail="指定的面板不存在")
+        if pinned.group_code != payload.group_code:
+            raise HTTPException(
+                status_code=422,
+                detail=f"面板 {pinned.name} 属于 {pinned.group_code} 组，与所选区域 {payload.group_code} 不一致",
+            )
+
+    targets = _resolve_bulk_countries(db, payload)
+    if not targets:
+        raise HTTPException(status_code=422, detail="没有选中任何国家：先选大洲或勾选具体国家")
+
+    existing = {item.country_code: item
+                for item in db.scalars(select(TransitRoute)
+                                       .where(TransitRoute.country_code.in_(targets))).all()}
+    if payload.only_existing:
+        targets = [code for code in targets if code in existing]
+        if not targets:
+            raise HTTPException(status_code=422, detail="选中的国家都还没有映射记录")
+
+    created = updated = 0
+    for code in targets:
+        route = existing.get(code)
+        if route is None:
+            db.add(TransitRoute(country_code=code, group_code=payload.group_code,
+                                pinned_vps_id=payload.pinned_vps_id,
+                                is_enabled=payload.is_enabled, note=None))
+            created += 1
+        else:
+            route.group_code = payload.group_code
+            route.pinned_vps_id = payload.pinned_vps_id
+            route.is_enabled = payload.is_enabled
+            updated += 1
+    target_label = payload.group_code + (f"/{pinned.name}" if pinned else "/自动")
+    write_audit(db, user, "bulk_update", "transit_route", None,
+                f"批量改映射 {created + updated} 个国家 → {target_label}"
+                f"（新建 {created} / 更新 {updated}）：{','.join(targets[:40])}"
+                + ("…" if len(targets) > 40 else ""))
+    db.commit()
+    return {"changed": created + updated, "created": created, "updated": updated,
+            "countries": targets, "group_code": payload.group_code,
+            "pinned_vps_id": payload.pinned_vps_id,
+            "pinned_vps_name": pinned.name if pinned else None}
+
+
+def _resolve_bulk_countries(db: Session, payload: TransitRouteBulkIn | "TransitRoutePinnedIn") -> list[str]:
+    """把"大洲 + 手工勾选"解析成最终要改的国家代码列表。
+
+    手工勾选优先：勾了国家就只改这些（允许跨大洲），否则按大洲整批取。
+    大洲的来源是「库里已有的映射」+「上架国家」，两者取并集——
+    只在购买页上架、还没建映射的国家也该能被批量指过去。
+    """
+    ticked = [code.strip().upper() for code in payload.country_codes if code and code.strip()]
+    ticked = list(dict.fromkeys(ticked))
+    if ticked:
+        return ticked
+    if not payload.continent:
+        return []
+
+    from app.data.site_catalog import continent_of
+
+    known = {item.country_code.upper()
+             for item in db.scalars(select(TransitRoute)).all()}
+    known |= _listed_country_codes(db)
+    return sorted(code for code in known if continent_of(code) == payload.continent)
+
+
+def _listed_country_codes(db: Session) -> set[str]:
+    """系统里真实存在的国家代码（地区表 + 台账 + 线路）。
+
+    只用 Region 表会漏掉"只在 IP 台账里出现过、还没建地区记录"的国家，
+    那些国家同样需要配映射，否则客户下单时找不到落地机器。
+    """
+    from app.data.site_catalog import COUNTRY_POPULARITY, CONTINENT_BY_COUNTRY
+
+    codes = {item.country_code.upper()
+             for item in db.scalars(select(Region).where(Region.country_code.is_not(None))).all()}
+    # 有已知大洲的国家才纳入批量范围：没登记过的代码连归到哪个洲都不知道，
+    # 强行加进来只会让"按大洲批量"出现一堆 other。
+    known_continents = set(CONTINENT_BY_COUNTRY) | set(COUNTRY_POPULARITY)
+    return {code for code in codes if code in known_continents}
+
+
+@router.post("/transit/routes/pin-vps")
+def pin_countries_to_vps(payload: TransitRoutePinnedIn, db: Session = Depends(get_db),
+                         user: User = Depends(require_roles("super_admin", "admin"))):
+    """一键把某个大洲 / 勾选的国家全部点名到某一台面板。
+
+    与 bulk 的区别只在语义：这里 pinned_vps_id 必填，调用方意图是"必须落在这台"，
+    不会因为漏传参数退化成"取消点名"。组代码从面板本身推导，不需要再传一遍，
+    也就不存在"组与面板不一致"这种情况。
+    """
+    vps = db.get(TransitVps, payload.pinned_vps_id)
+    if vps is None:
+        raise HTTPException(status_code=404, detail="指定的面板不存在")
+    if not vps.is_enabled:
+        # 停用的面板接不了新单，把国家指过去只会让订单全部卡在待配中转
+        raise HTTPException(status_code=422, detail=f"面板 {vps.name} 已停用，请先启用再指定")
+
+    proxy = TransitRouteBulkIn(group_code=vps.group_code, pinned_vps_id=vps.id,
+                               is_enabled=True, continent=payload.continent,
+                               country_codes=payload.country_codes)
+    targets = _resolve_bulk_countries(db, proxy)
+    if not targets:
+        raise HTTPException(status_code=422, detail="没有选中任何国家：先选大洲或勾选具体国家")
+
+    existing = {item.country_code: item
+                for item in db.scalars(select(TransitRoute)
+                                       .where(TransitRoute.country_code.in_(targets))).all()}
+    for code in targets:
+        route = existing.get(code)
+        if route is None:
+            db.add(TransitRoute(country_code=code, group_code=vps.group_code,
+                                pinned_vps_id=vps.id, is_enabled=True, note=None))
+        else:
+            route.group_code = vps.group_code
+            route.pinned_vps_id = vps.id
+            route.is_enabled = True
+    write_audit(db, user, "pin_vps", "transit_route", None,
+                f"批量指定 {len(targets)} 个国家 → {vps.name}（{vps.group_code}）："
+                + ",".join(targets[:40]) + ("…" if len(targets) > 40 else ""))
+    db.commit()
+    return {"changed": len(targets), "countries": targets, "pinned_vps_id": vps.id,
+            "pinned_vps_name": vps.name, "group_code": vps.group_code}
 
 
 @router.put("/transit/routes/{country_code}")
