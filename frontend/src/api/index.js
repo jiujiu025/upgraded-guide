@@ -348,6 +348,9 @@ export const mapSupplierRegion = (id, localRegionId) => client.patch(`/admin/sup
 export const saveSupplierRule = (payload) => client.post('/admin/suppliers/supply-rules', payload)
 // 面板备份与迁移
 export const createTransitBackup = (vpsId) => client.post(`/admin/transit/vps/${vpsId}/backups`)
+// V1：面板原生整库快照（含账号/设置/证书），恢复是整库覆盖
+export const createTransitBackupV1 = (vpsId) => client.post(`/admin/transit/vps/${vpsId}/backups/v1`)
+export const restoreTransitBackupV1 = (id, payload) => client.post(`/admin/transit/backups/${id}/restore-v1`, payload)
 // 备份前置体检：逐项告知卡在凭据 / 连通性 / 面板结构哪一步
 export const checkTransitBackup = (vpsId) => client.get(`/admin/transit/vps/${vpsId}/backup-doctor`)
 export const getTransitBackups = (params = {}) => client.get('/admin/transit/backups', { params })

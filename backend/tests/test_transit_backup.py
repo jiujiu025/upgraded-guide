@@ -52,6 +52,18 @@ class FakePanel:
     def used_ports(self):
         return {int(item["port"]) for item in self.inbounds}
 
+    # --- V1：面板原生整库快照 ---
+    def export_database(self):
+        if self.fail:
+            raise self.fail
+        # 造一个 1KB 的假 SQLite 文件头 + 填充，够通过"内容过短"的防呆检查
+        return b"SQLite format 3\x00" + b"x" * 1200, ".db"
+
+    def import_database(self, content, filename):
+        if self.fail:
+            raise self.fail
+        self.imported = {"content": content, "filename": filename}
+
     def add_inbound(self, payload):
         if self.fail:
             raise self.fail
@@ -204,9 +216,13 @@ def test_restore_rebuilds_inbounds_and_xray(api, monkeypatch):
     assert "socks-ORD-1-1" in tags
     assert target_panel.saved == 1 and target_panel.restarts == 1
 
-    detail = client.get("/api/admin/transit/backups", headers=headers).json()[0]
+    # 按 id 找：V2 恢复现在会额外生成一份回滚点快照，列表 [0] 未必是被恢复的那份
+    listed = client.get("/api/admin/transit/backups", headers=headers).json()
+    detail = next(item for item in listed if item["id"] == backup["id"])
     assert detail["status"] == "restored"
     assert detail["restored_to_vps_id"] == api["target"].id
+    # 回滚点确实生成了
+    assert any(item["note"] and "前置快照" in item["note"] for item in listed)
 
 
 def test_download_returns_archive(api, monkeypatch):
@@ -389,3 +405,124 @@ def test_backup_doctor_pinpoints_credential_failure(api, monkeypatch):
     assert "解密失败" in cred["message"]
     # 必须给出可操作的下一步
     assert "重新录入" in (cred["hint"] or "")
+
+
+# ---------------------------------------------------------------- V1 / V2 两种格式
+def test_v1_export_saves_whole_database(api, monkeypatch):
+    """V1 备份 = 把你手动的「备份与恢复 → 备份」自动化，产出整库快照。
+
+    与 V2 的关键差异：V1 拿的是面板数据库本身（含账号/设置/证书），
+    所以入库时 format=v1、db_kind=sqlite，并且不谎报入站条数。
+    """
+    panel = FakePanel()
+    monkeypatch.setattr(transit_service, "XuiClient", lambda *a, **k: panel)
+
+    client = api["client"]
+    headers = login(client)
+    response = client.post(f"/api/admin/transit/vps/{api['source'].id}/backups/v1", headers=headers)
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["format"] == "v1"
+    assert body["db_kind"] == "sqlite"
+    # 整库快照不解析内容，条数留 0 而不是编一个数字
+    assert body["inbound_count"] == 0
+    assert body["filename"].endswith(".db")
+    assert (api["tmp"] / "backups" / body["filename"]).exists()
+
+
+def test_v2_backup_is_marked_format_v2(api, monkeypatch):
+    """V2 备份必须标 format=v2，否则恢复时分不清该走哪条通道。"""
+    monkeypatch.setattr(transit_service, "XuiClient", lambda *a, **k: FakePanel(inbounds=[SAMPLE_INBOUND]))
+    client = api["client"]
+    headers = login(client)
+    response = client.post(f"/api/admin/transit/vps/{api['source'].id}/backups", headers=headers)
+    assert response.status_code == 200, response.text
+    assert response.json()["format"] == "v2"
+
+
+def test_v1_restore_requires_explicit_confirmation(api, monkeypatch):
+    """整库覆盖必须显式确认：点击一次就换掉目标面板的账号是不可接受的。"""
+    panel = FakePanel()
+    monkeypatch.setattr(transit_service, "XuiClient", lambda *a, **k: panel)
+
+    client = api["client"]
+    headers = login(client)
+    created = client.post(f"/api/admin/transit/vps/{api['source'].id}/backups/v1", headers=headers)
+    backup_id = created.json()["id"]
+
+    response = client.post(f"/api/admin/transit/backups/{backup_id}/restore-v1",
+                           json={"target_vps_id": api["target"].id, "confirm_overwrite": False},
+                           headers=headers)
+    assert response.status_code == 400
+    assert "确认" in response.json()["detail"]
+    # 没有回滚点、没有导入，目标面板没被动过
+    assert not hasattr(panel, "imported")
+
+
+def test_v1_restore_takes_rollback_snapshot_first(api, monkeypatch):
+    """V1 恢复前必须先给目标面板打回滚点。
+
+    目标面板的账号密码会被备份覆盖，没有回滚点就再也回不去。
+    """
+    panel = FakePanel()
+    monkeypatch.setattr(transit_service, "XuiClient", lambda *a, **k: panel)
+
+    client = api["client"]
+    headers = login(client)
+    created = client.post(f"/api/admin/transit/vps/{api['source'].id}/backups/v1", headers=headers)
+    backup_id = created.json()["id"]
+    # fixture 里的目标面板默认停用；V1 恢复要求目标可用（停用机接不了新单）
+    api["target"].is_enabled = True
+    api["db"].commit()
+
+    response = client.post(f"/api/admin/transit/backups/{backup_id}/restore-v1",
+                           json={"target_vps_id": api["target"].id, "confirm_overwrite": True},
+                           headers=headers)
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["rollback_snapshot"], "必须返回回滚点文件名"
+    assert body["rollback_snapshot"].endswith(".db")
+    # 回滚点确实落盘了
+    assert (api["tmp"] / "backups" / body["rollback_snapshot"]).exists()
+    # 必须明确告知账号被覆盖，否则用户刷新页面被踢出去还不知道为什么
+    assert "登录账号" in body["warning"]
+    assert panel.imported["filename"].endswith(".db")
+
+
+def test_restore_rejects_format_mismatch(api, monkeypatch):
+    """V1 包不能走 V2 恢复，反之亦然——否则用户会以为"恢复了但没效果"。"""
+    panel = FakePanel()
+    monkeypatch.setattr(transit_service, "XuiClient", lambda *a, **k: panel)
+
+    client = api["client"]
+    headers = login(client)
+    v1 = client.post(f"/api/admin/transit/vps/{api['source'].id}/backups/v1", headers=headers)
+    v1_id = v1.json()["id"]
+
+    wrong = client.post(f"/api/admin/transit/backups/{v1_id}/restore",
+                        json={"target_vps_id": api["target"].id, "dry_run": True},
+                        headers=headers)
+    assert wrong.status_code == 400
+    assert "V1" in wrong.json()["detail"]
+
+
+def test_v2_restore_also_takes_rollback_snapshot(api, monkeypatch):
+    """V2 虽然只做加法，但"合并出站与路由"仍可能搞乱目标配置，也要有回滚点。"""
+    panel = FakePanel(inbounds=[SAMPLE_INBOUND])
+    monkeypatch.setattr(transit_service, "XuiClient", lambda *a, **k: panel)
+
+    client = api["client"]
+    headers = login(client)
+    created = client.post(f"/api/admin/transit/vps/{api['source'].id}/backups", headers=headers)
+    backup_id = created.json()["id"]
+
+    # dry_run 不产生副作用，不打回滚点
+    dry = client.post(f"/api/admin/transit/backups/{backup_id}/restore",
+                      json={"target_vps_id": api["target"].id, "dry_run": True}, headers=headers)
+    assert dry.status_code == 200
+    assert "rollback_snapshot" not in dry.json() or dry.json().get("rollback_snapshot") is None
+
+    real = client.post(f"/api/admin/transit/backups/{backup_id}/restore",
+                       json={"target_vps_id": api["target"].id, "dry_run": False}, headers=headers)
+    assert real.status_code == 200, real.text
+    assert real.json()["rollback_snapshot"]

@@ -942,6 +942,17 @@ class TransitBackup(TimestampMixin, Base):
     restored_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     restored_to_vps_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
     error_message: Mapped[str | None] = mapped_column(String(500), nullable=True)
+    # 备份格式决定"恢复时会发生什么"，两种不能混：
+    #   v1 = 3x-ui 原生数据库快照（x-ui.db / x-ui.dump），恢复是整库覆盖，
+    #        连面板账号密码、设置、证书一起还原 —— 适合整机搬迁；
+    #   v2 = 平台结构化快照（入站 + Xray 出站路由的 JSON），恢复是逐条 add_inbound，
+    #        端口冲突跳过、不动目标已有内容 —— 适合只搬客户线路。
+    format: Mapped[str] = mapped_column(String(8), default="v2", server_default="v2",
+                                        nullable=False, index=True)
+    # v1 才有：数据库类型（sqlite / postgres），决定面板导出的是 .db 还是 .dump
+    db_kind: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    # 面板报告的版本，恢复前用来判断数据库结构是否兼容
+    panel_version: Mapped[str | None] = mapped_column(String(32), nullable=True)
 
 
 class IpAsset(TimestampMixin, Base):

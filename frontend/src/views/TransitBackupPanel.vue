@@ -4,12 +4,13 @@
 // 换机器只要把域名解析指到新 IP。
 import { computed, onMounted, reactive, ref } from 'vue'
 import {
-  Archive, ArrowRight, CheckCircle2, CircleAlert, Download, RefreshCw, RotateCcw, Stethoscope,
-  Trash2, X,
+  Archive, ArrowRight, CheckCircle2, CircleAlert, Download, HardDriveDownload, RefreshCw,
+  RotateCcw, Stethoscope, Trash2, X,
 } from 'lucide-vue-next'
 import {
-  checkTransitBackup, createTransitBackup, deleteTransitBackup, downloadTransitBackup,
-  getTransitBackups, migrateTransitPanel, restoreTransitBackup, rollbackTransitMigration,
+  checkTransitBackup, createTransitBackup, createTransitBackupV1, deleteTransitBackup,
+  downloadTransitBackup, getTransitBackups, migrateTransitPanel, restoreTransitBackup,
+  restoreTransitBackupV1, rollbackTransitMigration,
 } from '../api'
 
 const props = defineProps({
@@ -24,7 +25,7 @@ const loading = ref(true)
 const error = ref('')
 const notice = ref('')
 const sourceVpsId = ref('')
-const creating = ref(false)
+const creating = ref('')
 const busyId = ref(0)
 // 备份失败时最需要知道"卡在哪一步"：凭据要重录、网络要排查、还是面板版本问题。
 // 点「立即备份」失败后自动跑一次体检，把逐项结果摊开给人看，而不是只留一句红字。
@@ -112,6 +113,15 @@ async function rollback(item) {
 const restoreOpen = ref(false)
 const restoreTarget = ref('')
 const restoreBackup = ref(null)
+// V1 恢复独立一个弹窗：整库覆盖是破坏性操作，不能在 V2 那个弹窗里顺手点掉
+const v1Open = ref(false)
+const v1Target = ref('')
+const v1Backup = ref(null)
+const v1Running = ref(false)
+const v1Error = ref('')
+const v1Ack = ref('')
+// 必须手打的确认词。用 checkbox 会被肌肉记忆点掉，打字的摩擦力刚好
+const V1_ACK_WORD = "覆盖"
 const plan = ref(null)
 const planning = ref(false)
 const restoring = ref(false)
@@ -168,21 +178,27 @@ async function runDoctor(vpsId = Number(sourceVpsId.value)) {
   }
 }
 
-async function createBackup() {
+// creating 存格式而不是布尔：两个按钮各自显示"备份中…"，不会一起转
+async function createBackup(format = 'v2') {
   if (!sourceVpsId.value) return
-  creating.value = true
+  creating.value = format
   error.value = ''
   doctor.value = null
   try {
-    const { data } = await createTransitBackup(Number(sourceVpsId.value))
-    flash(`已备份：${data.inbound_count} 条入站，${formatSize(data.size_bytes)}`)
+    const call = format === 'v1' ? createTransitBackupV1 : createTransitBackup
+    const { data } = await call(Number(sourceVpsId.value))
+    if (format === 'v1') {
+      flash(`V1 整库快照已保存（${data.db_kind === 'postgres' ? 'PostgreSQL' : 'SQLite'} · ${formatSize(data.size_bytes)}）`)
+    } else {
+      flash(`V2 备份完成：${data.inbound_count} 条入站，${formatSize(data.size_bytes)}`)
+    }
     await load()
   } catch (err) {
-    error.value = err.userMessage || '备份失败'
+    error.value = err.userMessage || `${format.toUpperCase()} 备份失败`
     // 失败即自动体检：用户不用再点一次才知道原因
     runDoctor()
   } finally {
-    creating.value = false
+    creating.value = ''
   }
 }
 
@@ -223,6 +239,47 @@ function openRestore(item) {
   plan.value = null
   restoreError.value = ''
   restoreOpen.value = true
+}
+
+function openRestoreV1(item) {
+  v1Backup.value = item
+  v1Target.value = ''
+  v1Ack.value = ''
+  v1Error.value = ''
+  v1Open.value = true
+}
+
+// 目标不能是源面板本身：同机恢复没意义，中途出错会把正在跑的面板弄坏
+const v1Targets = computed(() =>
+  props.panels.filter((panel) => panel.id !== v1Backup.value?.vps_id),
+)
+
+async function runRestoreV1() {
+  if (!v1Backup.value || !v1Target.value) {
+    v1Error.value = '请选择目标面板'
+    return
+  }
+  if (v1Ack.value.trim() !== V1_ACK_WORD) {
+    v1Error.value = `请输入「${V1_ACK_WORD}」两个字确认你了解这是整库覆盖`
+    return
+  }
+  v1Running.value = true
+  v1Error.value = ''
+  try {
+    const { data } = await restoreTransitBackupV1(v1Backup.value.id, {
+      target_vps_id: Number(v1Target.value),
+      confirm_overwrite: true,
+    })
+    v1Open.value = false
+    flash(`V1 已整库覆盖到 ${data.target_vps_name}，回滚点：${data.rollback_snapshot || '—'}`)
+    // 覆盖后目标面板的账号已变，必须让人看到这条提示，不能只靠 flash 一闪
+    window.alert(data.warning)
+    await load()
+  } catch (err) {
+    v1Error.value = err.userMessage || 'V1 恢复失败'
+  } finally {
+    v1Running.value = false
+  }
 }
 
 async function runPlan() {
@@ -277,8 +334,12 @@ onMounted(load)
             {{ panel.name }}（{{ panel.group_code }}）
           </option>
         </select>
-        <button class="tb-primary" type="button" :disabled="creating || !sourceVpsId" @click="createBackup">
-          <Archive :size="14" />{{ creating ? '备份中…' : '立即备份' }}
+        <!-- 两种备份并列，标题写清差异：选错了代价很大（V1 恢复会换掉目标面板的登录账号） -->
+        <button class="tb-primary" type="button" :disabled="creating || !sourceVpsId" @click="createBackup('v2')" title="V2：只备份入站与 Xray，恢复时逐条重建，不动目标已有内容">
+          <Archive :size="14" />{{ creating === 'v2' ? '备份中…' : 'V2 备份' }}
+        </button>
+        <button class="tb-ghost" type="button" :disabled="creating || !sourceVpsId" @click="createBackup('v1')" title="V1：面板整库快照（含账号/设置/证书），恢复为整库覆盖">
+          <HardDriveDownload :size="14" />{{ creating === 'v1' ? '备份中…' : 'V1 备份' }}
         </button>
         <button class="tb-ghost" type="button" :disabled="loading" @click="load">
           <RefreshCw :size="14" />{{ loading ? '加载中…' : '刷新' }}
@@ -324,7 +385,15 @@ onMounted(load)
       <div v-for="item in backups" :key="item.id" class="tb-tr">
         <span>{{ formatTime(item.created_at) }}<small>{{ item.filename }}</small></span>
         <span><b>{{ item.vps_name }}</b><small>#{{ item.vps_id }}</small></span>
-        <span>{{ item.inbound_count }} 入站<small>{{ item.outbound_count }} 出站 · {{ item.rule_count }} 路由</small></span>
+        <!-- 内容列按格式给不同信息：V1 不说入站条数（整库快照不解析），说数据库类型才有意义 -->
+        <span v-if="item.format === 'v1'">
+          <em class="tb-fmt" data-fmt="v1">V1 整库</em>
+          <small>{{ item.db_kind === 'postgres' ? 'PostgreSQL .dump' : 'SQLite .db' }} · 含账号与设置</small>
+        </span>
+        <span v-else>
+          <em class="tb-fmt" data-fmt="v2">V2 结构化</em>
+          <small>{{ item.inbound_count }} 入站 · {{ item.outbound_count }} 出站 · {{ item.rule_count }} 路由</small>
+        </span>
         <span>{{ formatSize(item.size_bytes) }}</span>
         <span>
           <em class="tb-badge" :data-tone="STATUS_TONE[item.status] || 'wait'">
@@ -336,8 +405,15 @@ onMounted(load)
           <button type="button" :disabled="busyId === item.id" @click="download(item)" title="下载备份">
             <Download :size="13" />下载
           </button>
-          <button type="button" @click="openRestore(item)" title="恢复到另一台面板">
-            <RotateCcw :size="13" />恢复
+          <!-- 格式决定恢复方式，不给"通用恢复"：V1 走整库覆盖，V2 走逐条重建，混用会失败 -->
+          <button
+            v-if="item.format === 'v1'" type="button" @click="openRestoreV1(item)"
+            title="整库覆盖到另一台面板（会替换目标面板的账号与设置）"
+          >
+            <RotateCcw :size="13" />V1 恢复
+          </button>
+          <button v-else type="button" @click="openRestore(item)" title="逐条重建入站到另一台面板">
+            <RotateCcw :size="13" />V2 恢复
           </button>
           <button
             v-if="(item.note || '').startsWith('迁移回滚点')" type="button" class="danger"
@@ -351,9 +427,56 @@ onMounted(load)
     </div>
 
     <p class="tb-hint">
-      备份文件含 reality 私钥与客户 UUID，权限 600，只允许超级管理员下载。
-      恢复前先确认目标面板是空的：同端口已占用会被跳过，不会覆盖已有业务。
+      备份文件含 reality 私钥与客户 UUID，权限 600，只允许超级管理员下载。<br />
+      <b>V2 恢复只做加法</b>：同端口已占用会被跳过，不动目标面板已有内容；<b>V1 恢复是整库覆盖</b>，会连目标面板的登录账号一起替换，恢复前会自动打一份回滚点。
     </p>
+
+    <div v-if="v1Open" class="tb-dialog" role="dialog" aria-modal="true" aria-label="V1 整库恢复">
+      <div class="tb-dialog-card tb-v1-card">
+        <header>
+          <div>
+            <h2>V1 整库恢复</h2>
+            <p>{{ v1Backup?.filename }}</p>
+          </div>
+          <button type="button" aria-label="关闭" @click="v1Open = false"><X :size="16" /></button>
+        </header>
+
+        <!-- 风险要先讲清楚再看目标选择，顺序反了人就会先选完再随便确认 -->
+        <div class="tb-v1-warn">
+          <b>这是覆盖操作，不是合并</b>
+          <ul>
+            <li>目标面板的<b>全部入站、客户端、流量统计</b>会被备份里的内容替换；</li>
+            <li>目标面板的<b>登录账号与密码</b>会变成备份里那份，可能与你当前记录的不一样；</li>
+            <li>系统会自动先给目标面板打一份回滚点，出问题可以直接回去。</li>
+          </ul>
+        </div>
+
+        <label class="tb-v1-field">
+          <span>恢复到</span>
+          <select v-model="v1Target">
+            <option value="">选择目标面板</option>
+            <option v-for="panel in v1Targets" :key="panel.id" :value="String(panel.id)">
+              {{ panel.name }}（{{ panel.group_code }} 组{{ panel.is_enabled ? '' : ' · 已停用' }}）
+            </option>
+          </select>
+        </label>
+
+        <label class="tb-v1-field">
+          <span>输入「{{ V1_ACK_WORD }}」确认</span>
+          <input v-model="v1Ack" :placeholder="`请输入${V1_ACK_WORD}`" autocomplete="off" />
+        </label>
+
+        <p v-if="v1Error" class="tb-dialog-error">{{ v1Error }}</p>
+
+        <div class="tb-dialog-actions">
+          <button type="button" class="tb-ghost" @click="v1Open = false">取消</button>
+          <button
+            type="button" class="tb-danger" :disabled="v1Running || v1Ack.trim() !== V1_ACK_WORD"
+            @click="runRestoreV1"
+          >{{ v1Running ? '正在覆盖…' : '整库覆盖并恢复' }}</button>
+        </div>
+      </div>
+    </div>
 
     <div v-if="restoreOpen" class="tb-dialog" role="dialog" aria-modal="true">
       <div class="tb-dialog-card">
@@ -531,6 +654,23 @@ onMounted(load)
 .tb-actions button:disabled{opacity:.5;cursor:wait}
 .tb-hint{margin:0;color:#83958c;font-size:11px;line-height:1.7}
 .tb-dialog{position:fixed;inset:0;z-index:60;display:grid;place-items:center;padding:24px;background:#10231d66}
+/* 格式徽章：一眼区分 V1 整库 / V2 结构化，选错恢复方式的代价很大 */
+.tb-fmt{display:inline-block;margin-bottom:3px;padding:2px 7px;border-radius:4px;font-style:normal;font-size:10px;font-weight:700;letter-spacing:.02em}
+.tb-fmt[data-fmt="v1"]{background:#fdeee8;color:#a8432a;box-shadow:inset 0 0 0 1px #f4d3c8}
+.tb-fmt[data-fmt="v2"]{background:#e8f1fb;color:#2a5f8f;box-shadow:inset 0 0 0 1px #cfe0f2}
+/* V1 恢复弹窗：红边提示破坏性，正文把三条后果逐条列出 */
+.tb-v1-card{width:min(560px,100%);box-shadow:0 18px 48px #2a14112e,0 0 0 1px #f0cdc4}
+.tb-v1-warn{margin:14px 0 16px;padding:12px 14px;border:1px solid #f2cfc4;border-radius:7px;background:#fdf5f2}
+.tb-v1-warn>b{display:block;margin-bottom:6px;color:#a23232;font-size:12px}
+.tb-v1-warn ul{margin:0;padding-left:17px;color:#7a4a3f;font-size:11px;line-height:1.65}
+.tb-v1-warn li+li{margin-top:3px}
+.tb-v1-warn li b{color:#a23232}
+.tb-v1-field{display:grid;gap:5px;margin-bottom:12px;font-size:11px;color:#5f7469}
+.tb-v1-field select,.tb-v1-field input{height:36px;padding:0 10px;border:1px solid #d6e1db;border-radius:6px;background:#fff;font-family:inherit;font-size:12px;color:#22352e}
+.tb-v1-field input:focus{outline:2px solid #e0a99c;outline-offset:1px;border-color:#d98b78}
+.tb-danger{min-height:36px;padding:0 15px;border-radius:6px;background:#b8442c;color:#fff;font-size:12px;font-weight:700;font-family:inherit}
+.tb-danger:hover:not(:disabled){background:#a03a24}
+.tb-danger:disabled{opacity:.42;cursor:not-allowed}
 .tb-dialog-card{width:min(620px,100%);max-height:calc(100vh - 48px);overflow:auto;padding:20px 22px;border-radius:10px;background:#fff;box-shadow:0 18px 48px #0f2a1f2e}
 .tb-dialog-card header{display:flex;align-items:flex-start;justify-content:space-between;gap:14px}
 .tb-dialog-card h2{margin:0;font-size:16px;font-weight:680}

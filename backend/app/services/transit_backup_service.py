@@ -136,7 +136,7 @@ def create_backup(db: Session, vps: TransitVps, *, actor=None, note: str | None 
         vps_id=vps.id, vps_name=vps.name, filename=filename, storage_key=filename,
         size_bytes=len(compressed), checksum=hashlib.sha256(compressed).hexdigest(),
         inbound_count=len(inbounds), outbound_count=len(payload["xray"]["outbounds"]),
-        rule_count=len(payload["xray"]["rules"]), status="ready",
+        rule_count=len(payload["xray"]["rules"]), status="ready", format="v2",
         note=(note or "")[:255] or None, created_by=actor.id if actor else None,
     )
     db.add(record)
@@ -145,6 +145,132 @@ def create_backup(db: Session, vps: TransitVps, *, actor=None, note: str | None 
               detail=filename, actor=actor, vps_id=vps.id)
     db.flush()
     return record
+
+
+# ---------------------------------------------------------------- V1：面板原生快照
+def create_backup_v1(db: Session, vps: TransitVps, *, actor=None, note: str | None = None) -> TransitBackup:
+    """V1 备份：把你手动做的「系统状态 → 管理 → 备份与恢复 → 备份」自动化。
+
+    拿到的是面板**整个数据库**（x-ui.db / x-ui.dump），不只是入站：
+    面板账号、设置、证书、流量统计全在里面。所以：
+
+    - 恢复时是**整库覆盖**，目标面板现有的一切都会被替换掉；
+    - 适合整机搬迁、灾难恢复；不适合"只想搬几个客户线路"（那是 V2）。
+
+    与 V2 的取舍写在这里而不是散在代码里，因为选错了代价很大：
+    V1 恢复会连目标面板的账号密码一起换掉，操作人可能直接登不上面板。
+    """
+    try:
+        with _client_for(db, vps) as client:
+            content, suffix = client.export_database()
+    except TransitCredentialError as exc:
+        raise BackupError(
+            f"面板「{vps.name}」的登录凭据无法解密：{exc}。"
+            "请在「中转面板 → 编辑」里重新录入密码 / API Token 后再备份。",
+            code="CREDENTIAL_DECRYPT_FAILED", status=409,
+        ) from exc
+    except XuiError as exc:
+        raise BackupError(f"导出面板数据库失败：{exc}", code=exc.code, status=502) from exc
+
+    stamp = utcnow().strftime("%Y%m%d-%H%M%S")
+    filename = f"{_safe_stem(vps.name)}-v1-{stamp}{suffix}"
+    path = storage_root() / filename
+    path.write_bytes(content)
+    try:
+        path.chmod(0o600)   # 整库快照里有客户 UUID 与面板密钥
+    except OSError:
+        pass
+
+    record = TransitBackup(
+        vps_id=vps.id, vps_name=vps.name, filename=filename, storage_key=filename,
+        size_bytes=len(content), checksum=hashlib.sha256(content).hexdigest(),
+        # 整库快照拿不到结构化的入站条数（没解析 db），留 0 并在界面上说明；
+        # 硬编一个假的数字比留空更误导人。
+        inbound_count=0, outbound_count=0, rule_count=0,
+        status="ready", format="v1",
+        db_kind="postgres" if suffix == ".dump" else "sqlite",
+        note=(note or "")[:255] or None,
+        created_by=actor.id if actor else None,
+    )
+    db.add(record)
+    write_log(db, "info", "transit", "backup_v1_created",
+              f"面板 {vps.name} 已导出整库快照（{len(content) / 1024:.0f} KB）",
+              detail=filename, actor=actor, vps_id=vps.id)
+    db.flush()
+    return record
+
+
+def restore_backup_v1(db: Session, backup: TransitBackup, target: TransitVps, *,
+                      actor=None, confirm_overwrite: bool = False) -> dict:
+    """V1 恢复：把整库快照写回目标面板。
+
+    两道闸门，都是为了让"覆盖"这件事不可能被误触：
+
+    1. ``confirm_overwrite=True`` 必填——这是覆盖性操作，不能在界面上点一下就跑；
+    2. 恢复前自动给目标面板打一份 V1 快照（回滚点）。目标面板原有的账号密码
+       会被备份覆盖，没有回滚点就再也回不去。
+
+    第三个隐藏风险要提醒操作人：**如果备份来自别的面板，恢复后登录密码变成
+    源面板的**。这里不自动改目标面板的记录，但会把这件事写进返回值和日志，
+    否则操作人刷新页面就被踢出去了还不知道为什么。
+    """
+    if not confirm_overwrite:
+        raise BackupError(
+            "V1 恢复会整库覆盖目标面板（含登录账号），需要显式确认",
+            code="CONFIRM_REQUIRED", status=400,
+        )
+    if backup.format != "v1":
+        raise BackupError("这不是 V1 备份包，请改用 V2 恢复", code="FORMAT_MISMATCH", status=400)
+    if target.id == backup.vps_id:
+        # 同机恢复意义不大，而且中途出错会把正在跑的面板弄坏
+        raise BackupError("V1 恢复只能恢复到另一台面板", code="SAME_TARGET", status=400)
+    if not target.is_enabled:
+        raise BackupError(f"目标面板 {target.name} 已停用，请先启用", code="TARGET_DISABLED", status=400)
+
+    path = resolve_path(backup)
+    if not path.exists():
+        raise BackupError("备份文件不存在，可能已被清理", code="FILE_MISSING", status=404)
+    content = path.read_bytes()
+
+    # 回滚点：先给目标面板留一份自己能回去的现场
+    rollback_note = None
+    try:
+        rollback = create_backup_v1(db, target, actor=actor, note=f"V1 恢复前置快照（恢复 #{backup.id}）")
+        rollback_note = rollback.filename
+    except (BackupError, XuiError) as exc:
+        # 拿不到回滚点就不做覆盖操作：宁可失败也不做不可逆的事
+        raise BackupError(
+            f"无法为目标面板创建回滚点，已中止恢复：{exc}",
+            code="ROLLBACK_SNAPSHOT_FAILED", status=502,
+        ) from exc
+
+    try:
+        with _client_for(db, target) as client:
+            client.import_database(content, backup.filename)
+    except XuiError as exc:
+        backup.status = "failed"
+        backup.error_message = str(exc)[:500]
+        write_log(db, "error", "transit", "backup_v1_restore_failed",
+                  f"V1 快照 #{backup.id} 恢复到 {target.name} 失败：{exc.code}",
+                  detail=str(exc)[:800], actor=actor, vps_id=target.id)
+        db.flush()
+        raise BackupError(f"恢复失败：{exc}", code=exc.code, status=502) from exc
+
+    backup.status = "restored"
+    backup.restored_at = utcnow()
+    backup.restored_to_vps_id = target.id
+    backup.error_message = None
+    write_log(db, "info", "transit", "backup_v1_restored",
+              f"V1 快照 #{backup.id} 已整库覆盖到 {target.name}（回滚点 {rollback_note}）",
+              actor=actor, vps_id=target.id)
+    db.flush()
+    return {
+        "backup_id": backup.id, "target_vps_id": target.id, "target_vps_name": target.name,
+        "rollback_snapshot": rollback_note, "format": "v1",
+        # 界面必须显式提示：目标面板的账号现在是源面板的
+        "warning": "目标面板的登录账号、设置与证书已被备份包覆盖；"
+                   "如需回去请用回滚点快照。刷新页面前请确认你知道新的登录凭据。",
+    }
 
 
 def read_payload(backup: TransitBackup) -> dict:
@@ -186,11 +312,35 @@ def _inbound_for_create(item: dict) -> dict:
 
 
 def restore(db: Session, backup: TransitBackup, target: TransitVps, *, dry_run: bool = True,
-            actor=None) -> dict:
+            actor=None, take_rollback: bool = True) -> dict:
+    """V2 恢复：逐条重建入站 + 合并出站与路由。
+
+    与 V1 的本质区别（选之前必须知道）：
+    - **只做加法**：端口冲突跳过、不删目标已有入站，目标面板账号设置不动；
+    - 因此它是可逆的、风险低的，适合"只搬几个客户线路"。
+
+    ``take_rollback``：真正执行（非 dry_run）前，先给目标面板打一份 V2 快照。
+    即使只做加法，"合并出站和路由"也可能把目标面板的配置搞乱，
+    有回滚点才能一键退回。dry_run 不产生任何副作用，所以不打。
+    """
     if backup.status == "failed":
         raise BackupError("这份备份上次恢复失败，请先检查错误信息", code="BACKUP_FAILED", status=409)
+    if backup.format == "v1":
+        # 走错入口时直接说清楚，别让用户以为"恢复了但没效果"
+        raise BackupError("这是 V1 整库快照，请使用 V1 恢复", code="FORMAT_MISMATCH", status=400)
     data = read_payload(backup)
     inbounds = data.get("inbounds") or []
+
+    rollback_note = None
+    if not dry_run and take_rollback:
+        try:
+            snapshot = create_backup(db, target, actor=actor, note=f"V2 恢复前置快照（恢复 #{backup.id}）")
+            rollback_note = snapshot.filename
+        except (BackupError, XuiError) as exc:
+            raise BackupError(
+                f"无法为目标面板创建回滚点，已中止恢复：{exc}",
+                code="ROLLBACK_SNAPSHOT_FAILED", status=502,
+            ) from exc
 
     try:
         with _client_for(db, target) as client:
@@ -241,7 +391,7 @@ def restore(db: Session, backup: TransitBackup, target: TransitVps, *, dry_run: 
                 client.restart_xray()
 
             plan.update({"created": created, "skipped": skipped, "failed": failed,
-                         "dry_run": False})
+                         "dry_run": False, "rollback_snapshot": rollback_note})
     except XuiError as exc:
         backup.status = "failed"
         backup.error_message = str(exc)[:500]

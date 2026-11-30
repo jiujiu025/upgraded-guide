@@ -42,6 +42,8 @@ def _backup_view(item: TransitBackup) -> dict:
         "filename": item.filename,
         "size_bytes": item.size_bytes,
         "checksum": item.checksum,
+        "format": item.format or "v2",
+        "db_kind": item.db_kind,
         "inbound_count": item.inbound_count,
         "outbound_count": item.outbound_count,
         "rule_count": item.rule_count,
@@ -143,6 +145,62 @@ def backup_doctor(vps_id: int, db: Session = Depends(get_db),
 
     report["ok"] = all(item["ok"] for item in report["checks"])
     return report
+
+
+@router.post("/vps/{vps_id}/backups/v1")
+def create_backup_v1(vps_id: int, db: Session = Depends(get_db),
+                     user: User = Depends(require_roles("super_admin"))):
+    """V1 备份：自动执行面板「备份与恢复 → 备份」，产出整库快照。
+
+    与 V2 的区别一句话：V1 是**面板自己的数据库**（含账号、设置、证书），
+    V2 是**平台结构化的入站清单**（只够重建线路）。整机搬迁用 V1。
+    """
+    vps = db.get(TransitVps, vps_id)
+    if vps is None:
+        raise HTTPException(status_code=404, detail="面板不存在")
+    try:
+        record = backups.create_backup_v1(db, vps, actor=user)
+    except backups.BackupError as exc:
+        db.rollback()
+        raise HTTPException(status_code=exc.status, detail=str(exc)) from exc
+    write_audit(db, user, "backup_v1_create", "transit_backup", record.id,
+                f"V1 整库快照 {vps.name}（{record.db_kind}）")
+    db.commit()
+    db.refresh(record)
+    return _backup_view(record)
+
+
+class RestoreV1In(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    target_vps_id: int
+    # 整库覆盖是破坏性操作，必须显式确认；不设默认 True，逼前端写清楚
+    confirm_overwrite: bool = False
+
+
+@router.post("/backups/{backup_id}/restore-v1")
+def restore_backup_v1(backup_id: int, payload: RestoreV1In, db: Session = Depends(get_db),
+                      user: User = Depends(require_roles("super_admin"))):
+    """V1 恢复：把整库快照覆盖到目标面板。
+
+    危险点写在响应里返回给前端展示：目标面板的登录账号会变成备份里的那份。
+    """
+    backup = db.get(TransitBackup, backup_id)
+    if backup is None:
+        raise HTTPException(status_code=404, detail="备份不存在")
+    target = db.get(TransitVps, payload.target_vps_id)
+    if target is None:
+        raise HTTPException(status_code=404, detail="目标面板不存在")
+    try:
+        result = backups.restore_backup_v1(
+            db, backup, target, actor=user, confirm_overwrite=payload.confirm_overwrite)
+    except backups.BackupError as exc:
+        db.rollback()
+        raise HTTPException(status_code=exc.status, detail=str(exc)) from exc
+    write_audit(db, user, "backup_v1_restore", "transit_backup", backup.id,
+                f"V1 快照整库覆盖到 {target.name}（回滚点 {result['rollback_snapshot']}）")
+    db.commit()
+    return result
 
 
 @router.get("/backups")

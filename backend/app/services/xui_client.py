@@ -28,6 +28,11 @@ INBOUND_DEL_PATH = "/panel/api/inbounds/del/{inbound_id}"
 # 读 Xray 模板的候选路径：先 api 组，再登录组。
 # 2026-11-26 实测 2.4.6：GET 都返回 HTML 页面，真正的读取是 **POST /panel/xray/**，
 # 返回 {"success":true,"obj":"{\"xraySetting\":{...},\"inboundTags\":[...]}"}。
+# 数据库导出/导入路径。3.x 与 2.x 的命名不同，两套都试；
+# 顺序按新到旧，新版面板先命中就不用再打老路径（老面板会 404，代价很小）。
+DB_EXPORT_PATHS = ("/panel/api/server/getDb", "/server/getDb")
+DB_IMPORT_PATHS = ("/panel/api/server/importDB", "/server/importDB")
+
 XRAY_GET_PATHS = (
     "/panel/api/xray/",
     "/panel/xray/",
@@ -263,6 +268,97 @@ class XuiClient:
         return ports
 
     # ---- Xray 模板（出站 + 路由） ---------------------------------------
+    def export_database(self) -> tuple[bytes, str]:
+        """下载面板原生数据库快照（V1 备份）。
+
+        对应面板「系统状态 → 管理 → 备份与恢复 → 备份」，三种版本的接口不一样：
+        - 3.0+ 走 REST 风格的 ``/panel/api/server/getDb``；
+        - 2.x 走 ``/server/getDb``；
+        两者失败时再试表单提交（部分版本只认 POST）。
+
+        与 ``list_inbounds`` 的区别：这里拿到的是面板**整个**数据库，
+        包含入站、客户端、面板账号、设置、证书——恢复时是整库覆盖，
+        不是逐条重建。所以调用方必须明确这是"整机搬迁"语义。
+
+        返回 ``(内容字节, 建议后缀)``：SQLite 装的是 .db，PostgreSQL 版装的是
+        pg_dump 的 .dump，后缀不同，界面上要让用户看得出来。
+        """
+        self.login()
+        errors: list[str] = []
+        for path in DB_EXPORT_PATHS:
+            for method in ("GET", "POST"):
+                try:
+                    resp = self.client.request(method, f"{self.base}{path}")
+                except httpx.HTTPError as exc:
+                    errors.append(f"{path}({method})={type(exc).__name__}")
+                    continue
+                if resp.status_code in (401, 403):
+                    raise XuiAuthError(
+                        f"面板拒绝导出数据库（{resp.status_code}），请检查账号或 Token",
+                        status=resp.status_code,
+                    )
+                if resp.status_code != 200:
+                    errors.append(f"{path}({method})={resp.status_code}")
+                    continue
+                content = resp.content or b""
+                # 面板读不到数据库时会返回一段 JSON 错误或 HTML 页面，
+                # 直接当备份存下来最危险——恢复时才发现是个坏包。
+                if len(content) < 512:
+                    errors.append(f"{path}({method})=内容过短({len(content)}B)")
+                    continue
+                if content[:20].lstrip().startswith((b"<", b"{")):
+                    errors.append(f"{path}({method})=返回的不是数据库文件")
+                    continue
+                suffix = ".dump" if content[:5] == b"PGDMP" else ".db"
+                return content, suffix
+        raise XuiError(
+            "导出面板数据库失败（" + "，".join(errors) + "）",
+            code="XUI_DB_EXPORT",
+        )
+
+    def import_database(self, content: bytes, filename: str) -> None:
+        """上传数据库文件覆盖面板（V1 恢复）。
+
+        **这是破坏性操作**：面板拿到文件后会整体替换自己的数据库，
+        当前所有入站、客户端、账号设置全部丢失并变成备份里的那一份。
+        调用方必须先做好目标面板的现场备份，再调用这里。
+
+        上传方式按版本依次尝试：
+        1. multipart 的 ``/panel/api/server/importDB``（3.0+）
+        2. 同上路径但走老命名 ``/server/importDB``（2.x）
+        """
+        self.login()
+        errors: list[str] = []
+        for path in DB_IMPORT_PATHS:
+            try:
+                resp = self.client.request(
+                    "POST", f"{self.base}{path}",
+                    files={"db": (filename, content, "application/octet-stream")},
+                )
+            except httpx.HTTPError as exc:
+                errors.append(f"{path}={type(exc).__name__}")
+                continue
+            if resp.status_code in (401, 403):
+                raise XuiAuthError(
+                    f"面板拒绝导入数据库（{resp.status_code}）", status=resp.status_code
+                )
+            if resp.status_code >= 400:
+                errors.append(f"{path}={resp.status_code}")
+                continue
+            # 面板成功时返回 {"success":true}；返回 200 但 success=false 说明校验没过
+            try:
+                body = resp.json()
+            except ValueError:
+                body = None
+            if isinstance(body, dict) and body.get("success") is False:
+                errors.append(f"{path}={body.get('msg') or '面板报告失败'}")
+                continue
+            return
+        raise XuiError(
+            "导入面板数据库失败（" + "，".join(errors) + "）",
+            code="XUI_DB_IMPORT",
+        )
+
     def get_xray_template(self) -> dict:
         """读当前 Xray 模板。
 
