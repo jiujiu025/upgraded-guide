@@ -122,16 +122,29 @@ def settle_renewal(db: Session, order: Order, payment_status: str) -> CustomerLi
         raise HTTPException(status_code=409, detail="线路已删除，不能续费")
     now = utcnow()
     line.expires_at = max(line.expires_at, now) + timedelta(days=order.billing_days)
-    if line.status == "expired":
+    # 到期与停用两种「不能用」的状态，续费收款后都自动恢复使用（2026-11-30 玖夜确认）：
+    # 客户已经付了钱，没有理由让他再去催一次人工复效。
+    # 只排除 deleted（已删除，下面已提前拦掉）。
+    # 注意 pending_transit 不能在这里无条件拉回 active：中转没配好时线路本就不该宣称可用，
+    # 那种情况由中转任务在配好后自己置 active。
+    resumed_from = line.status if line.status in {"expired", "disabled"} else None
+    if resumed_from is not None:
         line.status = "active"
+        # 恢复后必须把停用痕迹清掉：否则客户侧线路卡片会一边显示"使用中"、
+        # 一边还挂着"已停用：欠费停机"，客户只会以为系统坏了。
+        # 历史留痕在审计里（suspend_line / resume 两类动作），不在业务字段上。
+        line.suspended_reason = None
+        line.suspended_at = None
     order.status = "completed"
     order.payment_status = payment_status
     order.renewal_completed_at = now
     customer = db.get(Customer, order.customer_id)
     if customer and customer.user_id:
+        resume_note = "，线路已恢复使用" if resumed_from else ""
         add_notification(
             db, customer.user_id, "线路续费已完成",
-            f"续费订单 {order.order_no} 已完成，线路到期时间延长 {order.billing_days} 天。", "renewal",
+            f"续费订单 {order.order_no} 已完成，线路到期时间延长 {order.billing_days} 天{resume_note}。",
+            "renewal",
         )
     return line
 

@@ -67,17 +67,34 @@ def _supplier_of(db: Session) -> Supplier | None:
 
 
 def _city_name(db: Session, order: Order) -> str | None:
-    """客户选了城市码时要换成上游认的城市名（上游按名字下单，不认我们的码）。"""
+    """客户选了城市码时要换成上游认的城市名（上游按名字下单，不认我们的码）。
+
+    同一个国家 + 城市码可能在多行里出现（分类各一行，社媒/直播复用住宅清单时
+    城市码相同）：按订单产品的分类先精确匹配，没命中再按国家 + 城市码兜底，
+    避免 ``scalar`` 在多行时取到不确定的那一行。
+    """
     code = (order.requested_city_code or "").strip()
     if not code:
         return None
     region = db.get(Region, order.region_id) if order.region_id else None
     if region is None:
         return None
+    product = db.get(Product, order.product_id) if order.product_id else None
+    category = product.resource_category if product is not None else None
+    if category:
+        row = db.scalar(select(CatalogCityOption).where(
+            CatalogCityOption.country_code == region.country_code,
+            CatalogCityOption.city_code == code,
+            CatalogCityOption.resource_category == category,
+        ))
+        if row is not None:
+            return row.city_name
+    # 没有该分类自己的行（社媒/直播复用住宅清单）：按国家 + 城市码兜底。
+    # 城市名在同一国家内唯一；显式排序让结果确定。
     row = db.scalar(select(CatalogCityOption).where(
         CatalogCityOption.country_code == region.country_code,
         CatalogCityOption.city_code == code,
-    ))
+    ).order_by(CatalogCityOption.id))
     return row.city_name if row else code
 
 

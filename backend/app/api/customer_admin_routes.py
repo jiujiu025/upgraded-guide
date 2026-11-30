@@ -22,6 +22,10 @@ from app.services.wallet_service import ensure_wallet
 
 router = APIRouter(prefix="/admin/customers", tags=["管理员客户管理"])
 
+# 线路备注标签色的取值，与 ``CustomerLineNoteIn`` 的 Literal 和数据库 CHECK 保持一致。
+# 顺序即前端展示顺序（蓝黄绿紫）。
+NOTE_COLORS = ("blue", "amber", "green", "purple")
+
 
 class CustomerUpdateIn(BaseModel):
     model_config = ConfigDict(extra="forbid")
@@ -191,12 +195,25 @@ def list_admin_customers(
     ).all()
     customer_ids = [row[0].id for row in rows]
     line_counts = {}
+    # 四色标签的线路数：客户给线路打的颜色是他自己的分组（重点/备用/客户A…），
+    # 客服要知道"这家有几条被标成了哪一类"。四个颜色共用同一次分组查询，
+    # 每个颜色用 CASE 求和，不额外扫表；已删除线路与 line_count 同口径排除。
+    color_counts: dict[int, dict[str, int]] = {}
     if customer_ids:
-        line_counts = dict(db.execute(
-            select(CustomerLine.customer_id, func.count(CustomerLine.id))
+        color_sums = [
+            func.sum(case((CustomerLine.note_color == color, 1), else_=0))
+            for color in NOTE_COLORS
+        ]
+        grouped = db.execute(
+            select(CustomerLine.customer_id, func.count(CustomerLine.id), *color_sums)
             .where(CustomerLine.customer_id.in_(customer_ids), CustomerLine.status != "deleted")
             .group_by(CustomerLine.customer_id)
-        ).all())
+        ).all()
+        for row in grouped:
+            line_counts[row[0]] = row[1]
+            color_counts[row[0]] = {
+                color: int(row[index + 2] or 0) for index, color in enumerate(NOTE_COLORS)
+            }
 
     items = []
     for customer, sales_name, sales_username, account_username, balance_cents, account_active in rows:
@@ -216,6 +233,11 @@ def list_admin_customers(
             # 没有钱包账户即 0，与 /wallet 口径一致；不再回退 customers.balance 浮点副本
             "balance_cents": int(balance_cents or 0),
             "line_count": line_counts.get(customer.id, 0),
+            # 客户给线路打的标签色分布：{"blue": 2, "amber": 0, "green": 1, "purple": 3}
+            # 没有颜色的记为 0，前端据此决定哪些颜色显示成可点的徽章。
+            "note_color_counts": color_counts.get(
+                customer.id, {color: 0 for color in NOTE_COLORS}
+            ),
             "created_at": customer.created_at,
         })
     return {"items": items, "total": total, "page": page, "page_size": page_size}
@@ -364,6 +386,7 @@ def get_admin_customer_records(
     limit: int = Query(default=50, ge=1, le=100),
     expiry: str = Query(default="all", pattern="^(all|expired|7d|30d|90d)$"),
     keyword: str | None = Query(default=None, max_length=120),
+    note_color: str | None = Query(default=None, pattern="^(blue|amber|green|purple)$"),
     db: Session = Depends(get_db),
     _: User = Depends(require_roles("super_admin", "admin")),
 ):
@@ -384,6 +407,8 @@ def get_admin_customer_records(
                 Region.name.ilike(pattern), Node.name.ilike(pattern),
                 CustomerLine.static_ip.ilike(pattern),
             ))
+        if note_color:
+            line_query = line_query.where(CustomerLine.note_color == note_color)
         if expiry == "expired":
             line_query = line_query.where(or_(
                 CustomerLine.status == "expired",
@@ -402,7 +427,7 @@ def get_admin_customer_records(
             "id": line.id, "product_name": product.name, "product_type": product.product_type,
             "region": region.name, "node_name": node.name, "static_ip": line.static_ip,
             "status": line.status, "started_at": line.started_at, "expires_at": line.expires_at,
-            "customer_note": line.customer_note, "order_id": line.order_id,
+            "customer_note": line.customer_note, "note_color": line.note_color, "order_id": line.order_id,
         } for line, product, region, node in rows]
     elif kind == "audit_logs":
         account = db.get(User, customer.user_id) if customer.user_id else None

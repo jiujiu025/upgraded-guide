@@ -2,6 +2,7 @@ from datetime import datetime
 
 import re
 import unicodedata
+from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
@@ -460,6 +461,8 @@ class LinePeriodOut(BaseModel):
 class CustomerLineOut(BaseModel):
     id: int
     region: str
+    # 国家代码（ISO 3166-1 alpha-2），前端据此画旗帜
+    country_code: str | None = None
     ip: str | None
     product_id: int
     product_type: str
@@ -471,6 +474,8 @@ class CustomerLineOut(BaseModel):
     expires_at: datetime
     customer_note: str | None
     node_link: str | None = None
+    # 备注标签色：blue / amber / green / purple；None 表示不设色
+    note_color: str | None = None
     subscription_url: str | None = None
     node_qr_data: str | None = None
     subscription_qr_data: str | None = None
@@ -480,10 +485,33 @@ class CustomerLineOut(BaseModel):
     # 二维码图片地址（后端按需渲染 SVG），前端直接当 <img src> 用
     node_qr_url: str | None = None
     subscription_qr_url: str | None = None
+    # 停用原因：仅 status == "disabled" 时有值，给客户看"为什么停了"
+    suspended_reason: str | None = None
+    # 生命周期派生字段（不落库，按 expires_at 现算）：valid / expired。
+    # 与 status 正交——停用中的线路也可能还在有效期内，客户要能同时看到两件事。
+    life_state: str = "valid"
+    # 客户现在到底能不能用：status == active 且未到期。前端不要自己拼这两个条件。
+    is_usable: bool = True
+
+
+class LineSuspendIn(BaseModel):
+    """停用线路：必须写原因，客户会看到。"""
+    model_config = ConfigDict(extra="forbid")
+
+    reason: str = Field(min_length=2, max_length=200)
+
+
+class LineResumeIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    reason: str | None = Field(default=None, max_length=200)
 
 
 class CustomerLineNoteIn(BaseModel):
     customer_note: str | None = Field(default=None, max_length=1000)
+    # 标签色白名单就地用 Literal 卡死：脏值在 FastAPI 校验层就被 422 挡住，
+    # 不用等到数据库 CHECK 抛 IntegrityError（那种报错对前端不友好）。
+    note_color: Literal["blue", "amber", "green", "purple"] | None = None
 
 
 class OrderIn(BaseModel):

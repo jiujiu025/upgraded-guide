@@ -1,0 +1,467 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>99IP 官网改版设计稿 · 首页 / 产品服务</title>
+<style>
+:root{
+  --brand:#1668dc;--brand-deep:#0b3d91;--brand-soft:#eaf2ff;
+  --ink:#16212e;--ink-2:#3d4a5a;--muted:#6b7787;--line:#e1e6ed;
+  --paper:#f6f8fb;--white:#fff;--ok:#16794f;--off:#8a93a0;
+  --radius:6px;--wrap:1200px;
+  --sans:-apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei","Hiragino Sans GB",Arial,sans-serif;
+  --mono:ui-monospace,SFMono-Regular,Consolas,"Liberation Mono",monospace;
+}
+*{box-sizing:border-box}
+html{scroll-behavior:smooth}
+body{margin:0;background:var(--white);color:var(--ink);font:15px/1.65 var(--sans);-webkit-font-smoothing:antialiased}
+button,input,select{font:inherit}
+button{cursor:pointer;border:0;background:none;color:inherit}
+a{color:inherit;text-decoration:none}
+h1,h2,h3,p{margin:0}
+.wrap{max-width:var(--wrap);margin:0 auto;padding:0 24px}
+.kicker{display:inline-flex;align-items:center;gap:8px;font-size:12px;font-weight:600;color:var(--brand);letter-spacing:.06em}
+.kicker::before{content:"";width:6px;height:6px;background:var(--brand);border-radius:1px}
+.hint{font-size:12px;color:var(--muted)}
+.btn{display:inline-flex;align-items:center;justify-content:center;gap:8px;height:42px;padding:0 20px;border-radius:var(--radius);font-size:14px;font-weight:600;white-space:nowrap}
+.btn-primary{background:var(--brand);color:#fff}
+.btn-primary:hover{background:var(--brand-deep)}
+.btn-line{border:1px solid #cbd5e2;color:var(--ink-2);background:#fff}
+.btn-line:hover{border-color:var(--brand);color:var(--brand)}
+.btn-sm{height:34px;padding:0 14px;font-size:13px}
+.link{color:var(--brand);font-size:13px;font-weight:600}
+.link:hover{text-decoration:underline}
+
+/* 预览工具条：不属于产品界面 */
+.protobar{background:#fbfcfe;border-bottom:1px dashed #b9c4d3;padding:10px 24px;font-size:12px;color:#69788a;display:flex;align-items:center;gap:18px;flex-wrap:wrap}
+.protobar b{color:#33445a;font-weight:600}
+.protobar .sw{display:inline-flex;border:1px solid #cbd5e2;border-radius:5px;overflow:hidden;background:#fff}
+.protobar .sw button{padding:5px 14px;font-size:12px;color:#5c6b7d}
+.protobar .sw button.on{background:#33445a;color:#fff}
+
+/* 统一头部 */
+.site-head{background:#fff;border-bottom:1px solid var(--line);position:sticky;top:0;z-index:20}
+.head-in{max-width:var(--wrap);margin:0 auto;padding:0 24px;height:76px;display:flex;align-items:center;gap:28px}
+.head-logo{display:flex;align-items:center;gap:14px;flex:0 0 auto}
+.head-logo img{width:112px;height:auto;display:block}
+.head-logo .sep{width:1px;height:26px;background:var(--line)}
+.head-logo .tag{font-size:12px;color:var(--muted);line-height:1.35;white-space:nowrap}
+.nav{display:flex;align-items:center;gap:24px;margin-left:auto}
+.nav button{font-size:14px;color:var(--ink-2);white-space:nowrap}
+.nav button:hover,.nav button.on{color:var(--brand)}
+.head-act{display:flex;align-items:center;gap:16px;padding-left:22px;border-left:1px solid var(--line)}
+.head-act .login{font-size:13px;color:var(--ink-2)}
+.head-act .login:hover{color:var(--brand)}
+.rulebar{background:var(--paper);border-bottom:1px solid var(--line)}
+.rulebar .wrap{height:34px;display:flex;align-items:center;gap:10px;font-size:12px;color:var(--muted)}
+.rulebar i{width:4px;height:4px;border-radius:50%;background:var(--brand);font-style:normal}
+
+/* 首屏 */
+.hero{background:var(--paper);border-bottom:1px solid var(--line)}
+.hero-in{display:grid;grid-template-columns:1.06fr .94fr;gap:64px;align-items:center;padding:76px 0 84px}
+.hero h1{font-size:clamp(34px,3.6vw,48px);line-height:1.24;letter-spacing:-.02em;font-weight:700;margin:18px 0 20px}
+.hero .lead{font-size:16px;line-height:1.85;color:var(--ink-2);max-width:520px}
+.hero .brandline{margin-top:14px;font-size:13px;color:var(--muted)}
+.hero .acts{display:flex;gap:12px;margin:32px 0 0;flex-wrap:wrap}
+.facts{display:grid;grid-template-columns:repeat(4,1fr);margin-top:52px;border-top:1px solid var(--line);padding-top:22px}
+.facts div+div{border-left:1px solid var(--line);padding-left:18px}
+.facts strong{display:block;font:600 22px/1.2 var(--mono);color:var(--ink)}
+.facts span{display:block;font-size:12px;color:var(--muted);margin-top:7px}
+.quick{background:#fff;border:1px solid #d5dde8;border-radius:8px;padding:24px}
+.quick h3{font-size:16px;font-weight:700}
+.quick .sub{font-size:12px;color:var(--muted);margin:5px 0 20px}
+.field{display:block;font-size:12px;color:var(--ink-2);font-weight:600;margin:0 0 7px}
+.quick select{width:100%;height:40px;padding:0 12px;border:1px solid #cbd5e2;border-radius:var(--radius);background:#fff;color:var(--ink);font-size:14px;margin-bottom:16px}
+.qgrid{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-bottom:18px}
+.qgrid label{display:flex;align-items:center;gap:8px;padding:10px 11px;border:1px solid #d5dde8;border-radius:var(--radius);font-size:13px;cursor:pointer}
+.qgrid label.on{border-color:var(--brand);background:var(--brand-soft);color:var(--brand-deep);font-weight:600}
+.qgrid input{accent-color:var(--brand)}
+.quick .btn{width:100%}
+.quick .foot{margin-top:12px;font-size:11px;color:var(--muted);line-height:1.6}
+
+/* 通用区块 */
+.sec{padding:72px 0;border-bottom:1px solid var(--line)}
+.sec-head{display:flex;align-items:flex-end;justify-content:space-between;gap:24px;margin-bottom:28px}
+.sec-head h2{font-size:28px;line-height:1.3;letter-spacing:-.02em;font-weight:700;margin-top:12px}
+.sec-head p{font-size:14px;color:var(--muted);max-width:620px;margin-top:9px;line-height:1.7}
+.note{background:var(--brand-soft);border-left:3px solid var(--brand);padding:12px 16px;font-size:13px;color:var(--brand-deep);line-height:1.7;margin-bottom:22px;border-radius:0 var(--radius) var(--radius) 0}
+
+/* 规格表 */
+.tablewrap{border:1px solid var(--line);border-radius:var(--radius);overflow-x:auto}
+table{border-collapse:collapse;width:100%;min-width:760px;font-size:14px}
+th{background:#f2f5f9;text-align:left;font-size:12px;font-weight:600;color:var(--ink-2);padding:13px 16px;border-bottom:1px solid var(--line);white-space:nowrap}
+td{padding:16px;border-bottom:1px solid var(--line);color:var(--ink-2);vertical-align:middle}
+tr:last-child td{border-bottom:0}
+tbody tr:hover{background:#fafcff}
+td.name{font-weight:600;color:var(--ink);white-space:nowrap}
+td.num{font:600 14px var(--mono);color:var(--ink)}
+.stock{display:inline-flex;align-items:center;gap:6px;font-size:12px;color:var(--ok);white-space:nowrap}
+.stock::before{content:"";width:6px;height:6px;border-radius:50%;background:var(--ok)}
+.stock.off{color:var(--off)}
+.stock.off::before{background:var(--off)}
+.price-cell{color:var(--brand);font-weight:600;white-space:nowrap;font-size:13px}
+
+/* 产品分区 */
+.plist{display:grid;gap:0;border:1px solid var(--line);border-radius:var(--radius);overflow:hidden}
+.pitem{display:grid;grid-template-columns:190px 1fr 190px;gap:0;border-bottom:1px solid var(--line)}
+.pitem:last-child{border-bottom:0}
+.pitem>div{padding:24px}
+.pitem>div+div{border-left:1px solid var(--line)}
+.pitem h3{font-size:18px;font-weight:700}
+.pitem .code{font:11px var(--mono);color:var(--muted);margin-top:6px;letter-spacing:.04em}
+.pitem .scene{font-size:13px;color:var(--ink-2);line-height:1.8}
+.spec{display:grid;grid-template-columns:repeat(3,1fr);gap:12px;margin-top:14px}
+.spec div{border-top:1px solid var(--line);padding-top:10px}
+.spec b{display:block;font:600 15px var(--mono);color:var(--ink)}
+.spec span{font-size:11px;color:var(--muted)}
+.pitem .side{display:flex;flex-direction:column;justify-content:center;gap:10px;align-items:flex-start}
+.pitem .side .hint{line-height:1.6}
+
+/* 地区 */
+.regions{display:flex;flex-wrap:wrap;gap:8px}
+.region{display:inline-flex;align-items:center;gap:8px;padding:8px 12px;border:1px solid var(--line);border-radius:var(--radius);font-size:13px;background:#fff}
+.region em{font:11px var(--mono);color:var(--muted);font-style:normal}
+.region:hover{border-color:var(--brand);color:var(--brand)}
+
+/* 流程 */
+.steps{display:grid;grid-template-columns:repeat(4,1fr);gap:0;border:1px solid var(--line);border-radius:var(--radius);overflow:hidden}
+.step{padding:22px;border-right:1px solid var(--line)}
+.step:last-child{border-right:0}
+.step .n{font:600 12px var(--mono);color:var(--brand)}
+.step h3{font-size:15px;font-weight:700;margin:10px 0 8px}
+.step p{font-size:12px;color:var(--muted);line-height:1.75}
+
+/* 两栏信息 */
+.two{display:grid;grid-template-columns:1fr 1fr;gap:20px}
+.box{border:1px solid var(--line);border-radius:var(--radius);padding:24px}
+.box h3{font-size:16px;font-weight:700;margin-bottom:10px}
+.box p{font-size:13px;color:var(--ink-2);line-height:1.8}
+.box ul{margin:12px 0 0;padding-left:18px;font-size:13px;color:var(--ink-2);line-height:2}
+.faq details{border-bottom:1px solid var(--line);padding:14px 0}
+.faq summary{font-size:14px;font-weight:600;cursor:pointer}
+.faq p{font-size:13px;color:var(--ink-2);line-height:1.8;padding:10px 0 2px}
+
+/* CTA */
+.cta{background:var(--paper);padding:56px 0;border-bottom:1px solid var(--line)}
+.cta-in{display:flex;align-items:center;justify-content:space-between;gap:30px}
+.cta h2{font-size:24px;font-weight:700}
+.cta p{font-size:13px;color:var(--muted);margin-top:8px}
+.cta .acts{display:flex;gap:12px}
+
+/* 页脚 */
+.foot{background:var(--paper);padding:56px 0 0}
+.foot-top{display:grid;grid-template-columns:1.4fr repeat(4,1fr);gap:32px;padding-bottom:44px}
+.foot-brand img{width:132px;height:auto;display:block}
+.foot-brand p{font-size:12px;color:var(--muted);line-height:1.8;margin-top:14px;max-width:260px}
+.foot-col b{display:block;font-size:12px;font-weight:600;color:var(--ink-2);margin-bottom:12px}
+.foot-col a{display:block;font-size:13px;color:var(--muted);padding:4px 0}
+.foot-col a:hover{color:var(--brand)}
+.foot-bot{border-top:1px solid var(--line);padding:18px 0 26px;display:flex;justify-content:space-between;gap:16px;font-size:12px;color:var(--muted);flex-wrap:wrap}
+.tbd{color:#a4711c;background:#fff6e5;padding:1px 6px;border-radius:3px;font-size:11px}
+
+.view{display:none}
+.view.on{display:block}
+
+@media(max-width:1024px){
+  .head-in{gap:16px}.nav{gap:14px}.head-logo .tag{display:none}
+  .hero-in{gap:36px}.hero-in{padding:56px 0 64px}
+}
+@media(max-width:768px){
+  .wrap,.head-in{padding-left:16px;padding-right:16px}
+  .head-in{height:64px}.head-logo img{width:96px}
+  .nav{display:none}.head-act{margin-left:auto;border-left:0;padding-left:0;gap:12px}
+  .head-act .login{display:none}
+  .rulebar .wrap{height:auto;padding-top:8px;padding-bottom:8px;line-height:1.6}
+  .hero-in{grid-template-columns:1fr;padding:44px 0 52px;gap:36px}
+  .hero h1{font-size:32px}.facts{grid-template-columns:1fr 1fr;gap:18px}
+  .facts div+div{border-left:0;padding-left:0}
+  .sec{padding:52px 0}.sec-head{display:block}.sec-head .link{display:inline-block;margin-top:14px}
+  .pitem{grid-template-columns:1fr}.pitem>div+div{border-left:0;border-top:1px solid var(--line)}
+  .two,.steps,.foot-top{grid-template-columns:1fr}
+  .steps .step{border-right:0;border-bottom:1px solid var(--line)}.steps .step:last-child{border-bottom:0}
+  .cta-in{display:block}.cta .acts{margin-top:20px}
+  .foot-top{gap:24px}
+}
+</style>
+</head>
+<body>
+
+<div class="protobar">
+  <b>设计稿预览 · v1</b>
+  <div class="sw">
+    <button class="on" data-go="home">首页</button>
+    <button data-go="products">产品服务</button>
+  </div>
+  <span>统一头部 / 首页 / 产品页 / 页脚。数据与文案为结构示意，具体值由业务接口渲染；价格为登录可见，故不展示金额。</span>
+</div>
+
+<header class="site-head">
+  <div class="head-in">
+    <a class="head-logo" href="#" aria-label="99IP 首页">
+      <img src="brand/99ip-logo.png" alt="99IP 玖玖IP">
+      <span class="sep"></span>
+      <span class="tag">全球住宅IP<br>跨境直播专线</span>
+    </a>
+    <nav class="nav">
+      <button data-go="products">产品服务</button>
+      <button>覆盖地区</button>
+      <button>解决方案</button>
+      <button>用户教程</button>
+      <button>资源中心</button>
+      <button>关于我们</button>
+    </nav>
+    <div class="head-act">
+      <button class="login">客户登录</button>
+      <button class="btn btn-primary btn-sm">立即选购</button>
+    </div>
+  </div>
+</header>
+<div class="rulebar">
+  <div class="wrap"><i></i>官网只展示有报价且已上架的国家 · 价格登录可见 · 交付内容以订单为准</div>
+</div>
+
+<!-- ============ 首页 ============ -->
+<main id="home" class="view on">
+
+  <section class="hero">
+    <div class="wrap hero-in">
+      <div>
+        <span class="kicker">玖玖云 · 跨境网络线路</span>
+        <h1>按业务选线路，<br>按订单交付。</h1>
+        <p class="lead">静态住宅 IP、社媒运营专线、手机直播专线、电脑直播专线。四条产品线按场景划分，地区、周期、库存与订单状态来自业务系统，能买什么、交付什么，页面上直接查得到。</p>
+        <p class="brandline">全球住宅IP ｜ 跨境直播专线 ｜ 让世界更近</p>
+        <div class="acts">
+          <button class="btn btn-primary">立即选购线路</button>
+          <button class="btn btn-line" data-go="products">查看产品对比</button>
+        </div>
+        <div class="facts">
+          <div><strong>4</strong><span>可选产品线</span></div>
+          <div><strong>3</strong><span>业务产品线</span></div>
+          <div><strong>34</strong><span>已上架地区（示例）</span></div>
+          <div><strong>登录</strong><span>可见价格与库存</span></div>
+        </div>
+      </div>
+      <div class="quick">
+        <h3>快速确认可购规格</h3>
+        <p class="sub">先选产品，再选国家；城市与 IP 段在下单时按可选范围确认。</p>
+        <label class="field" for="q-product">01 · 选择产品</label>
+        <select id="q-product"><option>静态住宅IP</option><option>社媒运营专线</option><option>手机直播专线</option><option>电脑直播专线</option></select>
+        <label class="field">02 · 选择国家</label>
+        <select><option>中国香港</option><option>日本</option><option>新加坡</option><option>美国</option><option>英国</option><option>更多地区在选购页查看</option></select>
+        <label class="field">03 · 选择周期</label>
+        <div class="qgrid">
+          <label class="on"><input type="radio" name="p" checked>30 天</label>
+          <label><input type="radio" name="p">90 天</label>
+          <label><input type="radio" name="p">180 天</label>
+          <label><input type="radio" name="p">365 天</label>
+        </div>
+        <button class="btn btn-primary">查看可购规格与价格</button>
+        <p class="foot">价格与库存需登录后查看；未登录时仅展示产品线与已上架国家。示例值由 /api/public/catalog 实值渲染。</p>
+      </div>
+    </div>
+  </section>
+
+  <section class="sec">
+    <div class="wrap">
+      <div class="sec-head">
+        <div><span class="kicker">产品矩阵</span><h2>四条产品线，按场景分清楚</h2><p>不做抽象的能力描述。下表列出每条线可查的规格、可售地区与价格可见规则。</p></div>
+        <button class="link" data-go="products">进入产品服务页 →</button>
+      </div>
+      <div class="note">官网采用人工上架制：只有已有报价、且管理员已上架的国家才会出现。缺报价的国家默认不上架，即使后续补价也不会自动恢复。</div>
+      <div class="tablewrap">
+        <table>
+          <thead><tr><th>产品</th><th>典型业务场景</th><th>可售地区</th><th>周期</th><th>库存</th><th>价格</th><th></th></tr></thead>
+          <tbody>
+            <tr><td class="name">静态住宅IP</td><td>跨境电商、账号长期固定地区部署</td><td class="num">33 <span class="hint">国</span></td><td>按目录</td><td><span class="stock">当前有货</span></td><td class="price-cell">登录后查看</td><td><button class="btn btn-line btn-sm">查看详情</button></td></tr>
+            <tr><td class="name">社媒运营专线</td><td>短视频与社媒内容运营、多平台访问</td><td class="num">23 <span class="hint">国</span></td><td>按目录</td><td><span class="stock">当前有货</span></td><td class="price-cell">登录后查看</td><td><button class="btn btn-line btn-sm">查看详情</button></td></tr>
+            <tr><td class="name">手机直播专线</td><td>移动端直播间推流与运营</td><td class="num">34 <span class="hint">国</span></td><td>按目录</td><td><span class="stock">当前有货</span></td><td class="price-cell">登录后查看</td><td><button class="btn btn-line btn-sm">查看详情</button></td></tr>
+            <tr><td class="name">电脑直播专线</td><td>电脑端直播、OBS 推流与团队协作</td><td class="num">34 <span class="hint">国</span></td><td>按目录</td><td><span class="stock off">以目录为准</span></td><td class="price-cell">登录后查看</td><td><button class="btn btn-line btn-sm">查看详情</button></td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p class="hint" style="margin-top:12px">表中地区数为上线初始化后的一次快照，实际值实时取接口；价格不在未登录态下发。</p>
+    </div>
+  </section>
+
+  <section class="sec">
+    <div class="wrap">
+      <div class="sec-head"><div><span class="kicker">怎么选</span><h2>不知道买哪条线？看差异，不看形容词</h2><p>只列能核对的差异项，不写无法验证的延迟、带宽与覆盖承诺。</p></div></div>
+      <div class="tablewrap">
+        <table>
+          <thead><tr><th>对比维度</th><th>静态住宅IP</th><th>社媒运营专线</th><th>手机 / 电脑直播专线</th></tr></thead>
+          <tbody>
+            <tr><td class="name">适用对象</td><td>需要固定地区出口的账号与店铺</td><td>社媒与短视频日常运营</td><td>直播推流，按设备端区分</td></tr>
+            <tr><td class="name">选择顺序</td><td colspan="3">先选产品 → 再选国家 → 城市与 IP 段 → 周期与数量</td></tr>
+            <tr><td class="name">可选城市 / IP 段</td><td>按目录提供</td><td>按目录提供</td><td>按目录提供</td></tr>
+            <tr><td class="name">交付内容</td><td colspan="3">交付链接、静态 IP、到期时间、订阅二维码与备注，可在客户中心查看</td></tr>
+            <tr><td class="name">价格规则</td><td colspan="3">登录可见；未登录仅返回产品线与国家，不含金额</td></tr>
+            <tr><td class="name">上架规则</td><td colspan="3">管理员按产品线逐国上架 / 下架，商品另有独立开关</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+  </section>
+
+  <section class="sec">
+    <div class="wrap">
+      <div class="sec-head"><div><span class="kicker">覆盖地区</span><h2>能买的国家，才列出来</h2><p>按国家 / 地区浏览，或直接从选购页按产品筛选。以下为结构示意，实际清单来自业务接口。</p></div><button class="link">浏览全部地区 →</button></div>
+      <div class="regions">
+        <span class="region">中国香港 <em>HK</em></span><span class="region">中国台湾 <em>TW</em></span>
+        <span class="region">日本 <em>JP</em></span><span class="region">新加坡 <em>SG</em></span>
+        <span class="region">韩国 <em>KR</em></span><span class="region">美国 <em>US</em></span>
+        <span class="region">英国 <em>GB</em></span><span class="region">德国 <em>DE</em></span>
+        <span class="region">法国 <em>FR</em></span><span class="region">荷兰 <em>NL</em></span>
+        <span class="region">马来西亚 <em>MY</em></span><span class="region">泰国 <em>TH</em></span>
+        <span class="region">越南 <em>VN</em></span><span class="region">阿联酋 <em>AE</em></span>
+        <span class="region">澳大利亚 <em>AU</em></span><span class="region">加拿大 <em>CA</em></span>
+        <span class="region">巴西 <em>BR</em></span><span class="region">南非 <em>ZA</em></span>
+        <span class="region">… 共 34 个地区</span>
+      </div>
+    </div>
+  </section>
+
+  <section class="sec">
+    <div class="wrap">
+      <div class="sec-head"><div><span class="kicker">下单与交付</span><h2>从选规格到拿到线路</h2><p>每一步都能回退；交付信息落在客户中心的线路详情里，可随时查。</p></div></div>
+      <div class="steps">
+        <div class="step"><span class="n">1</span><h3>选产品</h3><p>四条产品线按业务场景选择，价格未登录不展示。</p></div>
+        <div class="step"><span class="n">2</span><h3>选国家与城市</h3><p>只列已上架、有报价的国家；城市与 IP 段在可选范围内确认。</p></div>
+        <div class="step"><span class="n">3</span><h3>周期与数量</h3><p>按目录提供的周期下单，登录后可查看实时价格。</p></div>
+        <div class="step"><span class="n">4</span><h3>支付与交付</h3><p>订单完成后在客户中心查看交付链接、静态 IP、到期时间与订阅二维码。</p></div>
+      </div>
+    </div>
+  </section>
+
+  <section class="sec">
+    <div class="wrap two">
+      <div class="box"><h3>用户教程</h3><p>按设备与客户端找对应步骤，从导入线路到连接验证。</p><ul><li>Clash / V2Ray / NekoBox 配置</li><li>线路导入与订阅更新</li><li>常见连接问题排查</li></ul><p style="margin-top:14px"><button class="link">进入教程 →</button></p></div>
+      <div class="box faq"><h3>常见问题</h3>
+        <details open><summary>为什么价格要登录后才能看？</summary><p>业务规则如此：未登录时公开接口只返回产品线与国家，不返回金额；算价接口同样要求登录。登录后价格与官网一致。</p></details>
+        <details><summary>为什么有些国家没列出？</summary><p>缺报价的国家默认不上架；管理员下架的国家即使后来补价也不会自动恢复。</p></details>
+        <details><summary>下单后能拿到什么？</summary><p>交付链接、静态 IP、到期时间、订阅二维码与备注，都在客户中心的线路详情页，可按订单核对。</p></details>
+      </div>
+    </div>
+  </section>
+
+  <section class="cta">
+    <div class="wrap cta-in">
+      <div><h2>还没确定选哪条线？</h2><p>告诉我们目标地区、业务场景和使用周期，销售会按当前可上架的规格给方案。</p></div>
+      <div class="acts"><button class="btn btn-line">联系销售</button><button class="btn btn-primary">立即选购线路</button></div>
+    </div>
+  </section>
+</main>
+
+<!-- ============ 产品服务页 ============ -->
+<main id="products" class="view">
+  <section class="hero" style="padding:0">
+    <div class="wrap" style="padding-top:52px;padding-bottom:48px">
+      <span class="kicker">产品服务</span>
+      <h1 style="font-size:38px;line-height:1.25;font-weight:700;margin:14px 0 16px">四条产品线，规格一次看清</h1>
+      <p style="font-size:15px;color:var(--ink-2);max-width:680px;line-height:1.8">按业务场景划分，产品、地区、库存、价格与下单全部走业务接口。官网不做无法验证的性能承诺，交付内容以订单与客户中心记录为准。</p>
+      <div class="note" style="margin-top:24px;max-width:760px">价格登录可见：未登录时只返回产品线与国家，不含金额。以下地区数为结构示意，实际值按 /api/public/catalog 与后台上架状态实时渲染。</div>
+    </div>
+  </section>
+
+  <section class="sec">
+    <div class="wrap">
+      <div class="sec-head"><div><span class="kicker">产品列表</span><h2>选场景，再看规格</h2></div><button class="link">直接去选购 →</button></div>
+      <div class="plist">
+        <div class="pitem">
+          <div><h3>静态住宅IP</h3><div class="code">STATIC RESIDENTIAL</div></div>
+          <div><p class="scene">面向需要固定地区出口的跨境电商、账号长期运营与地区业务部署。运营商原生住宅属性，按国家、城市与 IP 段选择。</p>
+            <div class="spec"><div><b>33</b><span>已上架地区（示例）</span></div><div><b>按目录</b><span>可选周期</span></div><div><b>登录</b><span>价格可见</span></div></div></div>
+          <div class="side"><span class="stock">当前有货国家可见</span><span class="hint">交付：链接 / 静态 IP / 到期时间 / 订阅二维码</span><button class="btn btn-primary btn-sm">选择该产品</button></div>
+        </div>
+        <div class="pitem">
+          <div><h3>社媒运营专线</h3><div class="code">SOCIAL OPERATION</div></div>
+          <div><p class="scene">面向短视频与社媒内容运营、多平台账号日常访问。按目标市场选择地区与周期。</p>
+            <div class="spec"><div><b>23</b><span>已上架地区（示例）</span></div><div><b>按目录</b><span>可选周期</span></div><div><b>登录</b><span>价格可见</span></div></div></div>
+          <div class="side"><span class="stock">当前有货国家可见</span><span class="hint">交付：链接 / 静态 IP / 到期时间 / 订阅二维码</span><button class="btn btn-primary btn-sm">选择该产品</button></div>
+        </div>
+        <div class="pitem">
+          <div><h3>手机直播专线</h3><div class="code">LIVE / MOBILE</div></div>
+          <div><p class="scene">面向移动端直播间推流与运营，按国家选择线路；与电脑直播专线分开下单，规格不混用。</p>
+            <div class="spec"><div><b>34</b><span>已上架地区（示例）</span></div><div><b>按目录</b><span>可选周期</span></div><div><b>登录</b><span>价格可见</span></div></div></div>
+          <div class="side"><span class="stock">当前有货国家可见</span><span class="hint">交付：链接 / 静态 IP / 到期时间 / 订阅二维码</span><button class="btn btn-primary btn-sm">选择该产品</button></div>
+        </div>
+        <div class="pitem">
+          <div><h3>电脑直播专线</h3><div class="code">LIVE / DESKTOP</div></div>
+          <div><p class="scene">面向电脑端直播、OBS 推流与团队协作场景，按国家选择线路。</p>
+            <div class="spec"><div><b>34</b><span>已上架地区（示例）</span></div><div><b>按目录</b><span>可选周期</span></div><div><b>登录</b><span>价格可见</span></div></div></div>
+          <div class="side"><span class="stock">当前有货国家可见</span><span class="hint">交付：链接 / 静态 IP / 到期时间 / 订阅二维码</span><button class="btn btn-primary btn-sm">选择该产品</button></div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section class="sec">
+    <div class="wrap">
+      <div class="sec-head"><div><span class="kicker">产品对比</span><h2>差异只在能核对的地方</h2></div></div>
+      <div class="tablewrap">
+        <table>
+          <thead><tr><th>维度</th><th>静态住宅IP</th><th>社媒运营专线</th><th>手机直播专线</th><th>电脑直播专线</th></tr></thead>
+          <tbody>
+            <tr><td class="name">典型场景</td><td>店铺 / 账号固定地区</td><td>社媒与短视频运营</td><td>移动端直播推流</td><td>电脑端直播推流</td></tr>
+            <tr><td class="name">选择顺序</td><td colspan="4">产品 → 国家 → 城市与 IP 段 → 周期与数量</td></tr>
+            <tr><td class="name">上架地区</td><td class="num">33</td><td class="num">23</td><td class="num">34</td><td class="num">34</td></tr>
+            <tr><td class="name">价格</td><td colspan="4">登录可见；未登录接口不返回金额</td></tr>
+            <tr><td class="name">交付物</td><td colspan="4">交付链接、静态 IP、到期时间、订阅二维码与备注</td></tr>
+            <tr><td class="name">续费</td><td colspan="4">客户中心按线路续费，金额与官网一致</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+  </section>
+
+  <section class="sec">
+    <div class="wrap">
+      <div class="sec-head"><div><span class="kicker">购买前须知</span><h2>规则写在前面</h2></div></div>
+      <div class="two">
+        <div class="box faq">
+          <details open><summary>为什么有些国家看不到？</summary><p>官网是人工上架制：管理员按产品线逐国上架 / 下架，缺报价的国家默认不上架；人工下架后即使补价也不会自动恢复。</p></details>
+          <details><summary>价格可以不登录看吗？</summary><p>目前不行。公开目录只返回产品线与国家，算价接口要求登录；登录后价格与官网一致。</p></details>
+          <details><summary>交付后会拿到什么？</summary><p>交付链接、静态 IP、到期时间、订阅二维码与备注，可在客户中心线路详情里逐项核对。</p></details>
+        </div>
+        <div class="box"><h3>需要人帮忙选？</h3><p>提供目标地区、业务场景和使用周期，销售按当前已上架规格给方案；也可直接在选购页自助下单。</p><ul><li>官网下单：先选产品，再选国家</li><li>销售可代客户发起续费，但不代付</li><li>订单与线路状态在客户中心自查</li></ul><p style="margin-top:14px"><button class="link">联系销售 →</button></p></div>
+      </div>
+    </div>
+  </section>
+</main>
+
+<footer class="foot">
+  <div class="wrap">
+    <div class="foot-top">
+      <div class="foot-brand">
+        <img src="brand/99ip-logo.png" alt="99IP 玖玖IP">
+        <p>全球住宅IP ｜ 跨境直播专线 ｜ 让世界更近。产品、地区、库存、价格与订单状态由业务系统提供，交付内容以订单为准。</p>
+      </div>
+      <div class="foot-col"><b>产品</b><a href="#" data-go="products">静态住宅IP</a><a href="#" data-go="products">社媒运营专线</a><a href="#" data-go="products">手机直播专线</a><a href="#" data-go="products">电脑直播专线</a></div>
+      <div class="foot-col"><b>选购与交付</b><a href="#">覆盖地区</a><a href="#">立即选购</a><a href="#">下单流程</a><a href="#">客户中心</a></div>
+      <div class="foot-col"><b>支持</b><a href="#">用户教程</a><a href="#">资源中心</a><a href="#">常见问题</a><a href="#">联系我们</a></div>
+      <div class="foot-col"><b>关于</b><a href="#">关于我们</a><a href="#">联系销售</a><a href="#">服务说明</a><a href="#">消息推送设置</a></div>
+    </div>
+    <div class="foot-bot">
+      <span>© 2026 玖玖IP 99IP · <span class="tbd">备案号 / 资质信息待提供</span></span>
+      <span>产品与订单数据由业务系统提供 · 价格登录可见 · <span class="tbd">客服邮箱 / 企业微信 / Telegram 待确认</span></span>
+    </div>
+  </div>
+</footer>
+
+<script>
+const views = document.querySelectorAll('.view')
+const tabs = document.querySelectorAll('.protobar .sw button')
+function show(name){
+  views.forEach(v => v.classList.toggle('on', v.id === name))
+  tabs.forEach(t => t.classList.toggle('on', t.dataset.go === name))
+  window.scrollTo({ top: 0, behavior: 'auto' })
+  document.querySelectorAll('.nav button').forEach(b => b.classList.toggle('on', b.dataset.go === name))
+}
+document.querySelectorAll('[data-go]').forEach(el => el.addEventListener('click', e => { e.preventDefault(); show(el.dataset.go) }))
+document.querySelectorAll('.qgrid label').forEach(l => l.addEventListener('click', () => {
+  document.querySelectorAll('.qgrid label').forEach(x => x.classList.remove('on'))
+  l.classList.add('on')
+}))
+</script>
+</body>
+</html>

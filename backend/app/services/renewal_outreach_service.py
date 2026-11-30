@@ -157,7 +157,8 @@ def outreach_queue(
             CustomerLine.customer_id.in_(scoped_customer_ids(db, user)),
             # 必须含 expired：过期任务会把到期线路从 active 翻成 expired，只查 active 的
             # 话"昨天刚断"的客户会直接从外呼名单里消失，而这正是最该打电话的一批。
-            CustomerLine.status.in_({"active", "expired"}),
+            # 必须含 disabled：停用线路客户续费后会自动恢复使用，不催就永远停在那儿。
+            CustomerLine.status.in_({"active", "expired", "disabled"}),
             CustomerLine.expires_at <= horizon,
             CustomerLine.expires_at >= floor,
         )

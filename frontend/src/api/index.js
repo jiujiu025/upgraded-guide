@@ -395,6 +395,8 @@ export const disableIpAsset = (id) => client.post(`/admin/ip-pool/assets/${id}/d
 export const enableIpAsset = (id) => client.post(`/admin/ip-pool/assets/${id}/enable`)
 export const assignIpAsset = (id, payload) => client.post(`/admin/ip-pool/assets/${id}/assign`, payload)
 export const releaseIpAsset = (id) => client.post(`/admin/ip-pool/assets/${id}/release`)
+// 台账标签色（blue/amber/green/purple，传 null 清除）
+export const setIpAssetNoteColor = (id, payload) => client.post(`/admin/ip-pool/assets/${id}/note-color`, payload)
 export const getIpForwards = (params = {}) => client.get('/admin/ip-pool/forwards', { params })
 export const forwardIpAssets = (payload) => client.post('/admin/ip-pool/forwards', payload)
 export const retryIpForward = (id) => client.post(`/admin/ip-pool/forwards/${id}/retry`)

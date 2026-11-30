@@ -1,5 +1,6 @@
 <script setup>
 import BrandLogo from "../components/BrandLogo.vue";
+import CountryFlag from "../components/CountryFlag.vue";
 import OrderOnBehalfDialog from "../components/OrderOnBehalfDialog.vue";
 import ClientBuyPanel from "../components/ClientBuyPanel.vue";
 import DeliveryLinkInput from "../components/DeliveryLinkInput.vue";
@@ -12,6 +13,7 @@ import {
   Box,
   ChevronLeft,
   ChevronRight,
+  CircleAlert,
   CircleDollarSign,
   Copy,
   Database,
@@ -22,6 +24,7 @@ import {
   MessageSquare,
   MoreHorizontal,
   PackageSearch,
+  Pencil,
   RefreshCw,
   RotateCw,
   Search,
@@ -156,9 +159,30 @@ const filteredSalesCustomers = computed(() => {
 });
 const orderPages = computed(() => Math.max(1, Math.ceil(orderTotal.value / orderPageSize)));
 const salesOrderPages = computed(() => Math.max(1, Math.ceil(salesOrderTotal.value / salesOrderPageSize)));
-const filters = reactive({ product: "", region: "", status: "", note: "" });
+const filters = reactive({ product: "", region: "", status: "", note: "", noteColor: "", expiry: "" });
+// 「我的线路」和「续费管理」共用这一份筛选状态。不重置会出现很难解释的怪现象：
+// 线路页点了「仅看 7 天内到期」，切到续费页只剩几条，客户以为线路丢了。
+// 换页签就清空——两个页面各有入口，不指望跨页保留筛选。
+function resetLineFilters() {
+  filters.product = "";
+  filters.region = "";
+  filters.status = "";
+  filters.note = "";
+  filters.noteColor = "";
+  filters.expiry = "";
+  editingLineId.value = null;
+}
 const editingLineId = ref(null);
 const noteDraft = ref("");
+// 备注标签色：客户线路常常同产品多条，只靠文字仍要逐行读，颜色用来"按组扫"。
+// 只提供四个色，多一个就失去分组意义；null 表示不设色。
+const NOTE_COLORS = [
+  { value: "blue", label: "蓝" },
+  { value: "amber", label: "黄" },
+  { value: "green", label: "绿" },
+  { value: "purple", label: "紫" },
+];
+const noteColorDraft = ref(null);
 const renewDraft = reactive({
   lineId: null,
   billing_days: 30,
@@ -297,11 +321,35 @@ const filteredLines = computed(() =>
       (!filters.product || item.product_type === filters.product) &&
       (!filters.region || item.region === filters.region) &&
       (!filters.status || item.status === filters.status) &&
+      (!filters.noteColor || item.note_color === filters.noteColor) &&
+      // 临期只看"还在生效且 7 天内到期"：已停用/已过期的线路不该混进来干扰续费动作
+      (!filters.expiry ||
+        (item.status === "active" &&
+          daysLeft(item.expires_at) >= 0 &&
+          daysLeft(item.expires_at) <= 7 &&
+          item.expires_at)) &&
       (!filters.note ||
         (item.customer_note || "")
           .toLowerCase()
           .includes(filters.note.toLowerCase())),
   ),
+);
+// 颜色筛选条只显示"当前客户实际用到的颜色 + 条数"，避免五个按钮里三个是 0。
+const lineColorFacets = computed(() =>
+  NOTE_COLORS.map((color) => ({
+    ...color,
+    count: lines.value.filter((item) => item.note_color === color.value).length,
+  })).filter((color) => color.count > 0),
+);
+// 续费页与线路页共用 filters，但"可续费"只该露出还在生效的线路：
+// 已停用的先要恢复，已过期的要走别的流程，混进来只会让人点错。
+const renewalLines = computed(() =>
+  lines.value.filter((item) => {
+    if (item.status !== "active") return false;
+    if (filters.expiry === "7d" && !(daysLeft(item.expires_at) >= 0 && daysLeft(item.expires_at) <= 7)) return false;
+    if (filters.noteColor && item.note_color !== filters.noteColor) return false;
+    return true;
+  }),
 );
 const lineProducts = computed(() => [
   ...new Set(lines.value.map((item) => item.product_type)),
@@ -332,6 +380,32 @@ const pendingOrders = computed(() =>
     )
     .reduce((total, [, count]) => total + count, 0),
 );
+
+// 概览页提醒带：只放「不处理就会出事」的三件事，全部指向对应列表。
+// 纯展示层派生，不动接口口径；数字为 0 的项直接不出现，避免天天报零把人练成看而不见。
+const dashboardAlert = computed(() => {
+  const isSales = workspace.value === "sales";
+  const rows = [
+    {
+      value: expiringCount.value,
+      label: "条线路 7 天内到期",
+      to: renewalsPath.value,
+    },
+    {
+      value: pendingOrders.value,
+      label: "笔订单待处理",
+      to: isSales ? "/sales/orders" : "/client/orders",
+    },
+  ];
+  if (isSales) {
+    rows.unshift({
+      value: dashboard.value?.pending_delivery_orders || 0,
+      label: "笔订单待交付",
+      to: "/sales/orders",
+    });
+  }
+  return rows.filter((row) => Number(row.value) > 0);
+});
 
 const statusText = {
   unpaid: "未支付",
@@ -949,16 +1023,32 @@ async function submitRenewalCompletion() {
 function beginNote(line) {
   editingLineId.value = line.id;
   noteDraft.value = line.customer_note || "";
+  noteColorDraft.value = line.note_color || null;
 }
 async function saveNote(line) {
+  // 没写文字时不提交颜色：空备注配彩色标签只会误导自己"这条有说明"。
+  const text = noteDraft.value.trim();
   const succeeded = await runAction(
     () =>
       updateCustomerLineNote(line.id, {
-        customer_note: noteDraft.value.trim() || null,
+        customer_note: text || null,
+        note_color: text ? noteColorDraft.value || null : null,
       }),
     "备注已保存",
   );
   if (succeeded) editingLineId.value = null;
+}
+// 备注是客户给自己看的标签，最怕"点了没反应"。这里做两件兜底：
+// 1) 备注为空时仍然进编辑态（否则空白单元格无处可点）；
+// 2) Ctrl/⌘+Enter 直接保存，Esc 放弃，长备注不用去找保存按钮。
+function onNoteKeydown(event, line) {
+  if ((event.ctrlKey || event.metaKey) && event.key === "Enter") {
+    event.preventDefault();
+    saveNote(line);
+  } else if (event.key === "Escape") {
+    event.preventDefault();
+    editingLineId.value = null;
+  }
 }
 function beginRenew(line) {
   renewDraft.lineId = line.id;
@@ -1145,6 +1235,8 @@ async function confirmDelivery() {
 }
 
 watch(() => route.fullPath, load);
+// 换页签时清掉线路筛选（进页面时 load 会重置，但同一次会话内切页不会）。
+watch(() => page.value, () => resetLineFilters());
 onMounted(load);
 </script>
 
@@ -1255,20 +1347,27 @@ onMounted(load);
             ><button @click="error = ''">关闭</button>
           </div>
           <template v-if="page === 'dashboard'"
-            ><section class="metric-grid">
-              <article>
+            ><div v-if="dashboardAlert" class="overview-alert">
+              <div><CircleAlert :size="15" />需要今天处理</div>
+              <button v-for="row in dashboardAlert" :key="row.label" type="button" @click="router.push(row.to)">
+                <b>{{ row.value }}</b><span>{{ row.label }}</span>
+              </button>
+            </div>
+            <section class="metric-grid">
+              <article data-accent="brand">
                 <span>当前线路</span><strong>{{ lines.length }}</strong
                 ><small>{{ activeLines }} 条正常</small>
               </article>
-              <article>
+              <article :data-accent="abnormalLines ? 'warn' : 'good'">
                 <span>异常线路</span><strong>{{ abnormalLines }}</strong
-                ><small>仅统计接口返回状态</small>
+                ><small>{{ abnormalLines ? '按接口返回状态统计' : '全部正常' }}</small>
               </article>
-              <article>
+              <article :data-accent="expiringCount ? 'risk' : 'good'">
+                <span class="metric-flag" v-if="expiringCount">待续费</span>
                 <span>7 天内到期</span><strong>{{ expiringCount }}</strong
-                ><small>请及时处理续费</small>
+                ><small>{{ expiringCount ? '过期会直接断线，先处理' : '暂无临期线路' }}</small>
               </article>
-              <article>
+              <article :data-accent="pendingOrders ? 'warn' : 'calm'">
                 <span>待处理订单</span><strong>{{ pendingOrders }}</strong
                 ><small>含待支付与待确认</small>
               </article>
@@ -1556,6 +1655,32 @@ onMounted(load);
                 </option></select
               ><input v-model="filters.note" placeholder="搜索备注" />
             </div>
+            <p v-if="workspace !== 'client'" class="readonly-hint">
+              备注与标签色由客户自己维护，销售端只读展示；要改请让客户在客户中心修改，避免双方口径打架。
+            </p>
+            <div class="note-color-filter" aria-label="按条件筛选线路">
+              <button type="button" :class="{ on: !filters.expiry && !filters.noteColor }" @click="filters.expiry = ''; filters.noteColor = ''">全部线路</button>
+              <button
+                type="button"
+                class="filter-due"
+                :class="{ on: filters.expiry === '7d' }"
+                :disabled="!expiringCount"
+                :title="expiringCount ? '只看 7 天内到期的线路' : '当前没有临期线路'"
+                @click="filters.expiry = filters.expiry === '7d' ? '' : '7d'"
+              ><i class="note-dot due-dot"></i>7 天内到期 {{ expiringCount }}</button>
+              <span v-if="lineColorFacets.length" class="filter-divider"></span>
+              <template v-if="lineColorFacets.length">
+                <span>标签色</span>
+                <button
+                  v-for="facet in lineColorFacets"
+                  :key="facet.value"
+                  type="button"
+                  :data-color="facet.value"
+                  :class="{ on: filters.noteColor === facet.value }"
+                  @click="filters.noteColor = filters.noteColor === facet.value ? '' : facet.value"
+                ><i class="note-dot"></i>{{ facet.label }} {{ facet.count }}</button>
+              </template>
+            </div>
             <div v-if="!filteredLines.length" class="workspace-state compact">
               <Server :size="28" />
               <p>暂无符合条件的线路</p>
@@ -1574,25 +1699,64 @@ onMounted(load);
                 <span data-label="线路 / IP"
                   ><b>{{ line.line_name }}</b
                   ><small>{{ line.ip || "IP 待交付" }}</small></span
-                ><span data-label="地区 / 产品"
-                  >{{ line.region }}<small>{{ line.product_type }}</small></span
+                ><span data-label="地区 / 产品" class="line-region"
+                  ><span class="line-region-main"><CountryFlag :code="line.country_code" :size="18" />{{ line.region }}</span
+                  ><small>{{ line.product_type }}</small></span
                 ><span data-label="开通 / 到期"
                   >{{ dateTime(line.started_at)
                   }}<small>{{ dateTime(line.expires_at) }}</small></span
                 ><span data-label="状态"
                   ><em :data-status="line.status">{{
                     statusText[line.status] || line.status
-                  }}</em></span
-                ><span data-label="备注" class="note-cell"
-                  ><template v-if="editingLineId === line.id"
-                    ><input v-model="noteDraft" maxlength="1000" /><span
-                      ><button @click="saveNote(line)">保存</button
-                      ><button @click="editingLineId = null">取消</button></span
-                    ></template
-                  ><button v-else class="note-button" @click="beginNote(line)">
-                    {{ line.customer_note || "添加备注" }}
-                  </button></span
-                ><span class="line-more-cell"
+                  }}</em
+                  ><small
+                    v-if="line.status === 'disabled'"
+                    class="suspended-hint"
+                    :title="line.suspended_reason || ''"
+                    >{{ line.suspended_reason || "续费后自动恢复" }}</small
+                  ></span
+                ><span data-label="备注" class="note-cell">
+                  <span v-if="workspace !== 'client'" class="note-readonly">
+                    <span v-if="line.customer_note" class="note-button" :data-color="line.note_color || undefined">
+                      <i v-if="line.note_color" class="note-dot"></i>{{ line.customer_note }}
+                    </span>
+                    <span v-else class="note-empty">客户未备注</span>
+                  </span>
+                  <span v-else-if="editingLineId === line.id" class="note-edit">
+                    <textarea
+                      v-model="noteDraft"
+                      rows="2"
+                      maxlength="1000"
+                      placeholder="给这条线路起个名字，比如「主账号专用」「客户A 直播」「备用」"
+                      @keydown="onNoteKeydown($event, line)"
+                    ></textarea>
+                    <span class="note-colors" role="radiogroup" aria-label="标签颜色">
+                      <button
+                        v-for="color in NOTE_COLORS"
+                        :key="color.value"
+                        type="button"
+                        class="note-swatch"
+                        :data-color="color.value"
+                        :aria-label="`${color.label}色标签`"
+                        :aria-checked="noteColorDraft === color.value"
+                        :class="{ on: noteColorDraft === color.value }"
+                        @click="noteColorDraft = noteColorDraft === color.value ? null : color.value"
+                      ></button>
+                      <small>{{ noteColorDraft ? "再点一次取消" : "可选标签色" }}</small>
+                    </span>
+                    <span class="note-edit-actions">
+                      <button @click="saveNote(line)">保存</button>
+                      <button @click="editingLineId = null">取消</button>
+                      <small>Ctrl+Enter 保存 · Esc 取消</small>
+                    </span>
+                  </span>
+                  <button v-else class="note-button" :class="{ empty: !line.customer_note }" :data-color="line.note_color || undefined" @click="beginNote(line)">
+                    <template v-if="line.customer_note">
+                      <i v-if="line.note_color" class="note-dot"></i>{{ line.customer_note }}
+                    </template>
+                    <template v-else><Pencil :size="11" />添加备注</template>
+                  </button>
+                  </span><span class="line-more-cell"
                   ><button
                     class="icon-link"
                     :class="{ active: lineMenu?.line.id === line.id }"
@@ -1637,8 +1801,45 @@ onMounted(load);
                   <dd>{{ dateTime(detail.expires_at) }}</dd>
                 </div>
                 <div>
-                  <dt>客户备注</dt>
-                  <dd>{{ detail.customer_note || "—" }}</dd>
+                  <dt>备注 / 线路别名</dt>
+                  <dd>
+                    <span v-if="workspace !== 'client'" class="note-readonly">
+                      <span v-if="detail.customer_note" class="note-button" :data-color="detail.note_color || undefined">
+                        <i v-if="detail.note_color" class="note-dot"></i>{{ detail.customer_note }}
+                      </span>
+                      <span v-else class="note-empty">客户未备注</span>
+                    </span>
+                    <template v-else-if="editingLineId === detail.id">
+                      <span class="note-edit">
+                        <textarea v-model="noteDraft" rows="2" maxlength="1000" placeholder="给这条线路起个名字，方便自己认" @keydown="onNoteKeydown($event, detail)"></textarea>
+                        <span class="note-colors" role="radiogroup" aria-label="标签颜色">
+                          <button
+                            v-for="color in NOTE_COLORS"
+                            :key="color.value"
+                            type="button"
+                            class="note-swatch"
+                            :data-color="color.value"
+                            :aria-label="`${color.label}色标签`"
+                            :aria-checked="noteColorDraft === color.value"
+                            :class="{ on: noteColorDraft === color.value }"
+                            @click="noteColorDraft = noteColorDraft === color.value ? null : color.value"
+                          ></button>
+                          <small>{{ noteColorDraft ? "再点一次取消" : "可选标签色" }}</small>
+                        </span>
+                        <span class="note-edit-actions">
+                          <button @click="saveNote(detail)">保存</button>
+                          <button @click="editingLineId = null">取消</button>
+                          <small>Ctrl+Enter 保存 · Esc 取消</small>
+                        </span>
+                      </span>
+                    </template>
+                    <button v-else class="note-button" :class="{ empty: !detail.customer_note }" :data-color="detail.note_color || undefined" @click="beginNote(detail)">
+                      <template v-if="detail.customer_note">
+                        <i v-if="detail.note_color" class="note-dot"></i>{{ detail.customer_note }}
+                      </template>
+                      <template v-else><Pencil :size="11" />添加备注</template>
+                    </button>
+                  </dd>
                 </div>
               </dl>
               <h3 class="subheading">线路交付信息</h3>
@@ -1734,11 +1935,34 @@ onMounted(load);
               续费订单不会自动扣款；选择余额或在线支付后到账户余额完成付款，付款成功即延长到期时间，选择“联系经理确认”则由管理员人工完成。
             </div>
             <section class="workspace-panel">
-              <div class="panel-head"><h2>可续费线路</h2></div>
-              <div v-if="!lines.length" class="inline-empty">暂无线路</div>
-              <div v-for="line in lines" :key="line.id" class="renewal-row">
+              <div class="panel-head"><h2>可续费线路</h2><span>{{ renewalLines.length }} / {{ lines.length }} 条</span></div>
+              <!-- 续费是"到期驱动"的页面，默认先看临期；颜色标签复用客户自己打的分类 -->
+              <div class="note-color-filter" aria-label="筛选可续费线路">
+                <button type="button" :class="{ on: !filters.expiry && !filters.noteColor }" @click="filters.expiry = ''; filters.noteColor = ''">全部线路</button>
+                <button
+                  type="button"
+                  class="filter-due"
+                  :class="{ on: filters.expiry === '7d' }"
+                  :disabled="!expiringCount"
+                  @click="filters.expiry = filters.expiry === '7d' ? '' : '7d'"
+                ><i class="note-dot due-dot"></i>7 天内到期 {{ expiringCount }}</button>
+                <template v-if="lineColorFacets.length">
+                  <span class="filter-divider"></span>
+                  <span>标签色</span>
+                  <button
+                    v-for="facet in lineColorFacets"
+                    :key="facet.value"
+                    type="button"
+                    :data-color="facet.value"
+                    :class="{ on: filters.noteColor === facet.value }"
+                    @click="filters.noteColor = filters.noteColor === facet.value ? '' : facet.value"
+                  ><i class="note-dot"></i>{{ facet.label }} {{ facet.count }}</button>
+                </template>
+              </div>
+              <div v-if="!renewalLines.length" class="inline-empty">{{ lines.length ? '当前筛选下没有线路' : '暂无线路' }}</div>
+              <div v-for="line in renewalLines" :key="line.id" class="renewal-row">
                 <span
-                  ><b>{{ line.line_name }}</b
+                  ><span class="renewal-name"><CountryFlag :code="line.country_code" :size="18" /><b>{{ line.line_name }}</b></span
                   ><small
                     >{{ line.region }} · 到期
                     {{ dateTime(line.expires_at) }}</small
@@ -1758,6 +1982,12 @@ onMounted(load);
               class="workspace-panel renewal-form"
             >
               <h2>创建续费订单</h2>
+              <p
+                v-if="renewLine && renewLine.status === 'disabled'"
+                class="renewal-suspended"
+              >
+                该线路当前已停用{{ renewLine.suspended_reason ? `：${renewLine.suspended_reason}` : "" }}。续费付款成功后会自动恢复使用，无需再联系经理。
+              </p>
               <label
                 >续费周期<select v-model="renewDraft.billing_days">
                   <option
@@ -1969,37 +2199,45 @@ onMounted(load);
           </template>
 
           <template v-else-if="page === 'sales'"
-            ><section v-if="dashboard" class="metric-grid sales-metrics">
+            ><div v-if="dashboardAlert.length" class="overview-alert">
+              <div><CircleAlert :size="15" />需要今天处理</div>
+              <button v-for="row in dashboardAlert" :key="row.label" type="button" @click="router.push(row.to)">
+                <b>{{ row.value }}</b><span>{{ row.label }}</span>
+              </button>
+            </div>
+            <section v-if="dashboard" class="metric-grid sales-metrics">
+              <article data-accent="brand">
+                <span>本月回款</span><strong>{{ money(dashboard.monthly_sales) }}</strong>
+                <small>已收款订单，不含续费</small>
+              </article>
+              <article data-accent="good">
+                <span>本月续费回款</span><strong>{{ money(dashboard.monthly_renewals) }}</strong>
+                <small>续费单独统计，别和首单混着看</small>
+              </article>
+              <article :data-accent="dashboard.expiring_in_7_days ? 'risk' : 'calm'">
+                <span v-if="dashboard.expiring_in_7_days" class="metric-flag">要催</span>
+                <span>7 天内到期</span><strong>{{ dashboard.expiring_in_7_days }}</strong>
+                <small>{{ dashboard.expiring_in_7_days ? '断线即流失，优先联系' : '暂无临期' }}</small>
+              </article>
+              <article :data-accent="dashboard.pending_confirm_orders ? 'warn' : 'calm'">
+                <span>待确认订单</span><strong>{{ dashboard.pending_confirm_orders }}</strong>
+                <small>客户已下单，等你确认</small>
+              </article>
+              <article :data-accent="dashboard.pending_delivery_orders ? 'warn' : 'calm'">
+                <span>待交付订单</span><strong>{{ dashboard.pending_delivery_orders }}</strong>
+                <small>已收款未交付</small>
+              </article>
+              <article :data-accent="dashboard.unread_notifications ? 'info' : 'calm'">
+                <span>未读通知</span><strong>{{ dashboard.unread_notifications }}</strong>
+                <small>系统与客户消息</small>
+              </article>
               <article>
                 <span>客户总数</span><strong>{{ dashboard.customers }}</strong>
+                <small>名下全部客户</small>
               </article>
               <article>
-                <span>活跃线路</span
-                ><strong>{{ dashboard.active_lines }}</strong>
-              </article>
-              <article>
-                <span>7 天内到期</span
-                ><strong>{{ dashboard.expiring_in_7_days }}</strong>
-              </article>
-              <article>
-                <span>待确认订单</span
-                ><strong>{{ dashboard.pending_confirm_orders }}</strong>
-              </article>
-              <article>
-                <span>待交付订单</span
-                ><strong>{{ dashboard.pending_delivery_orders }}</strong>
-              </article>
-              <article>
-                <span>未读通知</span
-                ><strong>{{ dashboard.unread_notifications }}</strong>
-              </article>
-              <article>
-                <span>本月回款</span
-                ><strong>{{ money(dashboard.monthly_sales) }}</strong>
-              </article>
-              <article>
-                <span>本月续费回款</span
-                ><strong>{{ money(dashboard.monthly_renewals) }}</strong>
+                <span>活跃线路</span><strong>{{ dashboard.active_lines }}</strong>
+                <small>当前在用</small>
               </article>
             </section>
             <section class="workspace-panel invite-panel">

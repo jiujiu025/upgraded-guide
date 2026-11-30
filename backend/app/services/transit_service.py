@@ -74,8 +74,8 @@ def _step_log(db: Session, level: str, action: str, message: str, *,
               detail: str | None = None, order=None, line_id: int | None = None,
               vps_id: int | None = None, actor=None) -> None:
     """每个中转步骤一条日志。失败也不抛出——记日志绝不影响扣过钱的流程。"""
-    from app.services.log_service import write_log
-
+    # 模块顶部已经 import 过 write_log（第 40 行），这里原本又 import 一次，
+    # ruff 报 F811 重定义。函数内 import 没有任何作用，删掉。
     write_log(
         db, level, "transit", action, message, detail=detail,
         order_id=getattr(order, "id", None), line_id=line_id, vps_id=vps_id, actor=actor,
@@ -852,6 +852,9 @@ def attach_upgrade_transit(db: Session, *, order, line) -> TransitEndpoint | Non
     line.node_id = _node_for_endpoint(db, endpoint, region.id).id
     if endpoint.link:
         line.node_link = endpoint.link
-    line.remark = endpoint.remark
+    # 这里原本有一行 ``line.remark = endpoint.remark``。CustomerLine 上没有 remark 列，
+    # SQLAlchemy 对未映射属性的赋值只会写进对象 __dict__，flush 时不落库也不报错，
+    # 是一行纯粹的无效代码（已实测确认，不是故障点，别当成"升级卡待配中转"的原因）。
+    # 节点名由 _node_for_endpoint 写进 Node.name，中转备注在 TransitProvision.remark 上。
     db.flush()
     return endpoint

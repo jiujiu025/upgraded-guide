@@ -62,6 +62,11 @@ const saleUnitPrice = computed(() => selectedRetailPrice.value?.prices?.[String(
 const retailTotal = computed(() => Number(saleUnitPrice.value || 0) * Number(form.quantity || 0))
 const costTotal = computed(() => Number(selectedQuote.value?.unit_cost || 0) * Number(form.quantity || 0))
 const pendingCount = computed(() => orders.value.filter((item) => ['pending_payment', 'pending_confirm'].includes(item.status)).length)
+// 临期线路单独算一次，模板里既要用长度又要判空，避免同一个过滤写两遍。
+const nearExpiry = computed(() => subscriptions.value.filter((line) =>
+  line.status === 'active'
+  && new Date(line.expires_at) > Date.now()
+  && new Date(line.expires_at) <= Date.now() + 7 * 86400000))
 
 // ---- 销售单（代客下单）：产品类型 → 国家 → 城市 → IP 段 ----
 // 与资源池采购单的区别：销售单是卖给客户的，source_type=owned；
@@ -384,8 +389,8 @@ onMounted(load)
           <template v-if="activeTab === 'subscriptions'">
             <section class="subscription-summary" aria-label="订阅概况">
               <div><span>当前筛选线路</span><b>{{ subscriptions.length }}</b></div>
-              <div><span>即将到期</span><b>{{ subscriptions.filter((line) => new Date(line.expires_at) <= Date.now() + 7 * 86400000 && new Date(line.expires_at) > Date.now()).length }}</b></div>
-              <div><span>待付款订单</span><b>{{ pendingCount }}</b></div>
+              <div :data-tone="nearExpiry.length ? 'risk' : 'calm'"><span>7 天内到期</span><b>{{ nearExpiry.length }}</b><small>{{ nearExpiry.length ? '到期即断线' : '暂无临期' }}</small></div>
+              <div :data-tone="pendingCount ? 'warn' : 'calm'"><span>待付款订单</span><b>{{ pendingCount }}</b><small>{{ pendingCount ? '已下单未到账' : '无待办' }}</small></div>
             </section>
             <section class="filter-bar" aria-label="订阅筛选">
               <label><span>客户</span><select v-model="filters.customer_id"><option value="">全部客户</option><option v-for="item in options.customers" :key="item.id" :value="item.id">{{ item.name }} · {{ item.email }}</option></select></label>
@@ -548,6 +553,15 @@ onMounted(load)
 .subscription-summary{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));margin-bottom:14px;border:1px solid #dce5e1;border-radius:6px;background:#fff}
 .subscription-summary div{display:grid;gap:6px;padding:13px 17px;border-right:1px solid #e6ece9}.subscription-summary div:last-child{border:0}
 .subscription-summary span,.filter-bar label span{color:#71847c;font-size:10px}.subscription-summary b{font-size:20px;font-variant-numeric:tabular-nums}
+/* 概况三格：只有「要动手」的那格上色，其余保持中性，避免三格都抢注意力 */
+.subscription-summary div{position:relative}
+.subscription-summary small{color:#8e9d96;font-size:10px}
+.subscription-summary div[data-tone="risk"]{background:#fff8f6}
+.subscription-summary div[data-tone="risk"] b{color:#a8341f}
+.subscription-summary div[data-tone="risk"]:before{content:"";position:absolute;left:0;top:0;bottom:0;width:3px;background:#e0523f}
+.subscription-summary div[data-tone="warn"]{background:#fffdf6}
+.subscription-summary div[data-tone="warn"] b{color:#8a5f14}
+.subscription-summary div[data-tone="warn"]:before{content:"";position:absolute;left:0;top:0;bottom:0;width:3px;background:#e2a03a}
 .filter-bar{display:grid;grid-template-columns:1.35fr 1fr .85fr .85fr .9fr auto;align-items:end;gap:9px;margin-bottom:14px;padding:13px;border:1px solid #dce5e1;border-radius:6px;background:#fff}
 .filter-bar label,.order-form label{display:grid;gap:5px;min-width:0}
 .filter-bar select,.filter-bar input,.order-form select,.order-form input,.order-form textarea{width:100%;min-width:0;height:36px;padding:0 9px;border:1px solid #cbd9d3;border-radius:5px;background:#fff;color:#243831;font:12px inherit}

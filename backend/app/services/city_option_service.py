@@ -25,9 +25,6 @@ AUTO_ASSIGN_LABEL = "自动分配（不指定城市）"
 # 采购只走资源池 1。城市清单里只有这个来源的行能保证“能选就能买”；
 # manual 是历史手工清单，985 目前只有只读接口。见 docs/城市号段来源与多池归属方案.md。
 POOL_ONE_SOURCE = "supplier_global_proxy"
-# 社媒 / 直播没有自己的城市清单（上游同步只覆盖住宅 IP 的位置）。
-# 它们的落地城市复用住宅清单，只借“地理位置”，号段不借——
-# 住宅号段是住宅 IP 的前缀，跟社媒/直播机房的落地位置没有关系。
 SHARED_CITY_CATEGORY = "static_residential"
 SEGMENT_SPLIT_PATTERN = re.compile(r"[,，;；\s]+")
 # 上游号段形如 ``1.1.1``（/24 的前三段），也允许 ``1.1.1.0/24`` 这类完整写法。
@@ -106,8 +103,10 @@ def city_rows_for(db: Session, resource_category: str | None,
                   country_code: str | None) -> tuple[list[CatalogCityOption], bool]:
     """返回 (城市行, 是否来自住宅清单的共享回退)。
 
-    社媒/直播没有自己的城市清单时，借用住宅 IP 的位置清单：客户选的是“落地在哪个城市”，
-    不涉及号段归属。有自有清单的分类仍然优先用自己的。
+    社媒/直播没有自己的城市清单时，借用住宅 IP 的位置清单。**城市和号段都借**：
+    三类产品线买的是同一个货源（上游的静态住宅 IP），区别只在有没有中转
+    （见 ``transit_service``），所以住宅的段对社媒/直播同样成立——选了段，
+    采购就按段买那批住宅 IP，只是再多一跳中转。有自有清单的分类仍然优先用自己的。
     """
     rows = options_of(db, resource_category, country_code, enabled_only=True)
     if rows:
@@ -168,9 +167,9 @@ def customer_options(db: Session, product: Product) -> dict:
             {
                 "city_code": option.city_code,
                 "city_name": option.city_name,
-                # 共享清单只借位置，不借号段：住宅段跟社媒/直播落地机房无关，
-                # 留着会让客户以为可选段，提交时又被拒。
-                "segments": [] if shared else normalize_segments(option.ip_segments),
+                # 共享清单的城市与号段都来自住宅：三类产品线同一个货源，
+                # 区别只是有没有中转，所以号段照给，前端标一句“共用库存”即可。
+                "segments": normalize_segments(option.ip_segments),
                 "note": option.note,
             }
             for option in rows
@@ -203,13 +202,9 @@ def resolve_choice(db: Session, product: Product, region: Region,
         return CityChoice()
 
     country_code = (region.country_code or "").upper()
-    options, shared = city_rows_for(db, product.resource_category, country_code)
+    options, _shared = city_rows_for(db, product.resource_category, country_code)
     if not options:
         raise CitySelectionError("该地区暂不支持指定城市，请选择自动分配")
-    # 共享回来的是住宅位置清单，号段是住宅 IP 的前缀，跟自有线路的落地机房无关。
-    # 只允许指定城市，不允许指定段——否则等于给了客户一个交付不了的承诺。
-    if shared and segment_raw:
-        raise CitySelectionError("该产品线是自有线路，不按住宅 IP 段交付；城市可以指定，号段请留空")
 
     option = _match_option(options, code_raw) if code_raw else None
     if code_raw and option is None:

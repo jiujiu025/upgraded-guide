@@ -15,7 +15,6 @@
 """
 from __future__ import annotations
 
-from datetime import datetime
 from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query
@@ -37,7 +36,7 @@ from app.services.ip_pool_service import (
     list_assets,
     mark_in_use,
     parse_bulk_lines,
-    release_for_line,
+    set_note_color,
 )
 from app.services.log_service import write_log
 
@@ -75,6 +74,11 @@ class BulkAssetIn(BaseModel):
         return value
 
 
+class NoteColorIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    note_color: Literal["blue", "amber", "green", "purple"] | None = None
+
+
 class ForwardIn(BaseModel):
     model_config = ConfigDict(extra="forbid")
     asset_ids: list[int] = Field(min_length=1, max_length=50)
@@ -107,6 +111,9 @@ def list_ip_assets(
     segment: str | None = Query(default=None, max_length=64),
     customer_id: int | None = None,
     keyword: str | None = Query(default=None, max_length=80),
+    # 到期看板按 SQL 过滤：0 = 只看已过期；N = 今天起 N 天内（含已过期）。
+    # 之前只在前端按当页筛，翻页就失真，和"共 N 条"对不上。
+    expiring_days: int | None = Query(default=None, ge=0, le=365),
     page: int = Query(default=1, ge=1),
     page_size: int = Query(default=50, ge=1, le=200),
     db: Session = Depends(get_db),
@@ -114,7 +121,8 @@ def list_ip_assets(
 ):
     return list_assets(
         db, status=status, source=source, country_code=country_code, segment=segment,
-        customer_id=customer_id, keyword=keyword, page=page, page_size=page_size,
+        customer_id=customer_id, keyword=keyword, expiring_days=expiring_days,
+        page=page, page_size=page_size,
     )
 
 
@@ -149,6 +157,26 @@ def create_bulk(payload: BulkAssetIn, db: Session = Depends(get_db), user: User 
         "parsed": len(rows), "created": len(result["created"]),
         "skipped": result["skipped"], "failed": result["failed"], "parse_errors": errors,
     }
+
+
+@router.post("/assets/{asset_id}/note-color")
+def set_asset_note_color(
+    asset_id: int,
+    payload: NoteColorIn,
+    db: Session = Depends(get_db),
+    user: User = Admin,
+):
+    """给 IP 打标签色（传 null 清除）。只影响展示分组，不动状态与分配关系。"""
+    asset = db.get(IpAsset, asset_id)
+    if asset is None:
+        raise HTTPException(status_code=404, detail="IP 不存在")
+    try:
+        set_note_color(db, asset, payload.note_color, actor=user)
+        db.commit()
+    except IpPoolError as exc:
+        db.rollback()
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return {"id": asset.id, "note_color": asset.note_color}
 
 
 @router.post("/assets/{asset_id}/disable")

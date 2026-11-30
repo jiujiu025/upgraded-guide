@@ -123,6 +123,14 @@ class CustomerLine(TimestampMixin, Base):
     expires_at: Mapped[datetime] = mapped_column(nullable=False, index=True)
     status: Mapped[str] = mapped_column(String(30), default="active", index=True)
     customer_note: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # 备注标签色：blue / amber / green / purple，NULL 表示不设色。
+    # 只做展示分组用，业务逻辑不读它；白名单校验在前端与 PATCH 接口两处都做。
+    note_color: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    # ---- 停用（status == "disabled"）相关 ----
+    # 与 customer_note 分开存：customer_note 是客户自己写的备注，不能拿来放停用原因，
+    # 否则客户改一下备注就把"为什么被停"冲掉了。
+    suspended_reason: Mapped[str | None] = mapped_column(String(200), nullable=True)
+    suspended_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     node_link: Mapped[str | None] = mapped_column(Text, nullable=True)
     subscription_url: Mapped[str | None] = mapped_column(Text, nullable=True)
     node_qr_data: Mapped[str | None] = mapped_column(Text, nullable=True)
@@ -981,6 +989,9 @@ class IpAsset(TimestampMixin, Base):
 
     status: Mapped[str] = mapped_column(String(20), default="idle", server_default="idle",
                                         nullable=False, index=True)
+    # 台账自己的标签色（blue/amber/green/purple），和客户线路用的是同一套取值：
+    # 运营按用途分组（"直播专用""待测""肖总号段"），筛选条据此快速圈出一批。
+    note_color: Mapped[str | None] = mapped_column(String(16), nullable=True, index=True)
     customer_id: Mapped[int | None] = mapped_column(ForeignKey("customers.id"), nullable=True, index=True)
     order_id: Mapped[int | None] = mapped_column(ForeignKey("orders.id"), nullable=True, index=True)
     line_id: Mapped[int | None] = mapped_column(Integer, nullable=True, index=True)

@@ -23,13 +23,13 @@ from __future__ import annotations
 import ipaddress
 import json
 import re
-from datetime import datetime
+from datetime import datetime, timedelta
 
 from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from app.models import Customer, IpAsset, IpForward, Order, Region, Supplier, TransitVps
+from app.models import Customer, IpAsset, IpForward, Order, Region, TransitVps
 from app.models.base import utcnow
 from app.services.log_service import write_log
 from app.services.transit_credentials import (
@@ -44,6 +44,9 @@ SOURCE_LABELS = {"supplier": "上游采购", "manual": "手动录入"}
 # 手动录入只接收静态住宅：运营补的是"上游没有的号段"，
 # 社媒/直播的 IP 必须走上游+中转，手动塞进去会让出口属性说不清。
 MANUAL_IP_TYPES = {"static_residential": "静态住宅", "native": "原生住宅", "datacenter": "机房"}
+
+# IP 台账的标签色，与 customer_lines.note_color 同一套取值（见 CustomerLineNoteIn 的 Literal）。
+NOTE_COLORS = ("blue", "amber", "green", "purple")
 
 
 class IpPoolError(Exception):
@@ -272,6 +275,7 @@ def list_assets(
     db: Session, *, status: str | None = None, source: str | None = None,
     country_code: str | None = None, segment: str | None = None,
     customer_id: int | None = None, keyword: str | None = None,
+    note_color: str | None = None, expiring_days: int | None = None,
     page: int = 1, page_size: int = 50,
 ) -> dict:
     query = select(IpAsset)
@@ -285,6 +289,18 @@ def list_assets(
         query = query.where(IpAsset.segment == segment)
     if customer_id:
         query = query.where(IpAsset.customer_id == customer_id)
+    # 标签色筛选。这一行之前漏了：参数一路透传进函数却没进 WHERE，
+    # 前端点"蓝色 3"看着按钮高亮了，列表其实没变——这类"静默失效"最难被发现。
+    if note_color:
+        query = query.where(IpAsset.note_color == note_color)
+    # 到期看板：之前只能在前端按当页过滤，翻页就失真。放到 SQL 里才和服务端分页对得上。
+    # expiring_days=0 表示"只要已过期"；正数表示"今天起 N 天内到期（含已过期）"。
+    if expiring_days is not None:
+        # 用 utcnow：expires_at 落库就是 UTC 朴素时间（见 models/base.utcnow）。
+        # 之前写成 datetime.now()（服务器本地时间），UTC+8 机器上会多算 8 小时，
+        # 刚好到期的 IP 被漏进/漏出看板，测试在 UTC 环境下还发现不了。
+        deadline = utcnow() + timedelta(days=expiring_days)
+        query = query.where(IpAsset.expires_at.is_not(None), IpAsset.expires_at <= deadline)
     if keyword:
         like = f"%{keyword.strip()}%"
         query = query.where(IpAsset.ip.like(like) | IpAsset.city_name.like(like)
@@ -326,6 +342,9 @@ def _asset_view(db: Session, asset: IpAsset) -> dict:
         "line_id": asset.line_id,
         "expires_at": asset.expires_at,
         "note": asset.note,
+        # 标签色必须回传：不回的话前端永远渲染成无颜色，
+        # 点色块保存成功了页面也不变色（PATCH 只更新本地字段，重新拉列表又变回无色）。
+        "note_color": asset.note_color,
         "created_at": asset.created_at,
         "forward": {
             "id": forward.id,
@@ -348,6 +367,11 @@ def assets_summary(db: Session) -> dict:
 
     configured = db.scalar(
         select(func.count()).select_from(IpForward).where(IpForward.status == "configured")) or 0
+    # 到期看板的全池口径：前端之前拿不到，只能按当页算，翻页后数字会变。
+    now = utcnow()
+    deadline = now + timedelta(days=7)
+    expiring = count(IpAsset.expires_at.is_not(None), IpAsset.expires_at <= deadline)
+    critical = count(IpAsset.expires_at.is_not(None), IpAsset.expires_at <= now + timedelta(days=3))
     return {
         "total": count(),
         "idle": count(IpAsset.status == "idle"),
@@ -355,6 +379,8 @@ def assets_summary(db: Session) -> dict:
         "manual": count(IpAsset.source == "manual"),
         "supplier": count(IpAsset.source == "supplier"),
         "forwarded": configured,
+        "expiring_7": expiring,
+        "expiring_3": critical,
         "countries": db.scalar(
             select(func.count(func.distinct(IpAsset.country_code))).select_from(IpAsset)) or 0,
         "segments": db.scalar(
@@ -373,10 +399,33 @@ def distinct_facets(db: Session) -> dict:
         select(IpAsset.segment, func.count()).where(IpAsset.segment.is_not(None))
         .group_by(IpAsset.segment).order_by(IpAsset.segment)
     ).all()
+    # 标签色分布：和客户管理列表同一口径，前端据此决定显示哪几枚彩色筛选按钮。
+    color_rows = db.execute(
+        select(IpAsset.note_color, func.count())
+        .where(IpAsset.note_color.is_not(None))
+        .group_by(IpAsset.note_color)
+    ).all()
+    color_counts = {color: int(total) for color, total in color_rows}
     return {
         "countries": [{"code": code, "name": name or code, "count": total} for code, name, total in countries],
         "segments": [{"segment": seg, "count": total} for seg, total in segments],
+        "note_colors": [
+            {"value": color, "count": color_counts.get(color, 0)} for color in NOTE_COLORS
+        ],
     }
+
+
+# ---------------------------------------------------------------- 标签
+def set_note_color(db: Session, asset: IpAsset, note_color: str | None, *, actor=None) -> IpAsset:
+    """给台账打/清标签色。白名单在这里再挡一次：服务层也可能被定时任务或脚本调用。"""
+    if note_color is not None and note_color not in NOTE_COLORS:
+        raise IpPoolError(f"不支持的标签色：{note_color}", code="INVALID_COLOR")
+    previous = asset.note_color
+    asset.note_color = note_color
+    write_log(db, "info", "ip_pool", "asset_note_color",
+              f"IP {asset.ip} 标签色 {previous or '-'} → {note_color or '-'}", actor=actor)
+    db.flush()
+    return asset
 
 
 # ---------------------------------------------------------------- 分配

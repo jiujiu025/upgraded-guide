@@ -228,15 +228,19 @@ def _add_social_product(api, country_code="US"):
     return product.id
 
 
-def test_social_line_reuses_residential_cities_without_segments(api):
-    """社媒没有自己的城市清单时，借住宅的位置，但不给号段。"""
+def test_social_line_reuses_residential_cities_and_segments(api):
+    """社媒没有自己的城市清单时，借住宅的位置**和号段**。
+
+    三类产品线买的是同一个上游静态住宅 IP 货源，只差有没有中转，
+    所以住宅的段对社媒同样成立。
+    """
     create_city(api, "US", "LAX", "洛杉矶", "149.52")
     social_id = _add_social_product(api)
     body = api["client"].get("/api/catalog/cities", params={"product_id": social_id},
                              headers=api["headers"]["customer"]).json()
     assert body["shared"] is True
     assert [item["city_name"] for item in body["items"]] == ["洛杉矶"]
-    assert body["items"][0]["segments"] == []
+    assert body["items"][0]["segments"] == ["149.52"]
 
 
 def test_social_line_can_pick_city(api):
@@ -247,10 +251,26 @@ def test_social_line_can_pick_city(api):
     assert response.json()["requested_city_code"] == "LAX"
 
 
-def test_social_line_rejects_ip_segment(api):
-    """住宅号段跟自有线路落地无关，选了必须拒绝而不是静默忽略。"""
+def test_social_line_can_pick_ip_segment(api):
+    """社媒专线 = 静态住宅 IP + 中转，号段同样要能指定。
+
+    号段进的是同一套上游 ``buy_static_ip`` 参数，选段就是按段买那批住宅 IP，
+    区别只是后面多一跳中转。
+    """
     create_city(api, "US", "LAX", "洛杉矶", "149.52")
     social_id = _add_social_product(api)
     response = order_on_behalf(api, product_id=social_id, city_code="LAX", ip_segment="149.52")
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["requested_city_code"] == "LAX"
+    assert body["requested_ip_segment"] == "149.52"
+
+
+def test_social_line_rejects_segment_outside_city(api):
+    """号段必须属于所选城市，跨城市仍然拒绝（不是“自有线路不能选段”）。"""
+    create_city(api, "US", "LAX", "洛杉矶", "149.52")
+    create_city(api, "US", "NYC", "纽约", "192.200")
+    social_id = _add_social_product(api)
+    response = order_on_behalf(api, product_id=social_id, city_code="LAX", ip_segment="192.200")
     assert response.status_code == 422
-    assert "自有线路" in response.text
+    assert "不属于城市" in response.text

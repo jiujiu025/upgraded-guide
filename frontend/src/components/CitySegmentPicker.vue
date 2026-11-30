@@ -11,6 +11,7 @@
 import { computed, onMounted, ref, watch } from 'vue'
 import { Loader2, MapPin, Search } from 'lucide-vue-next'
 import { getCatalogCities } from '../api'
+import CountryFlag from './CountryFlag.vue'
 
 const props = defineProps({
   productId: { type: Number, default: null },
@@ -42,6 +43,11 @@ const pinnedSegment = computed(() => {
   return chosen && !filteredSegments.value.includes(chosen) ? chosen : ''
 })
 const cityPrefix = computed(() => options.value.country_name || '')
+// 城市卡片上的旗帜：优先用后端给的 country_code，取不到就不画（不猜国家）
+const cityCountryCode = computed(() => options.value.country_code || '')
+// 社媒/直播没有自有城市清单，借的是住宅的城市与号段（后端 shared=true）。
+// 号段照样能选，只是库存和静态住宅共用一个池，界面上说明一句，避免客户以为有独立库存。
+const sharedList = computed(() => options.value.shared === true)
 
 function update(patch) {
   emit('update:modelValue', { cityCode: '', ipSegment: '', ...props.modelValue, ...patch })
@@ -101,7 +107,8 @@ onMounted(load)
       <span class="city-title"><MapPin :size="13" /> 指定城市 / IP 段（可选）</span>
       <small>不选则由系统按库存自动分配</small>
     </div>
-    <p v-else class="city-hint">不选则由系统按库存自动分配；选了就按所选城市 / 号段交付。</p>
+    <p v-else-if="plain" class="city-hint">不选则由系统按库存自动分配；选了就按所选城市 / 号段交付。</p>
+    <p v-if="plain && sharedList" class="city-hint">号段与静态住宅共用库存，售罄时会提示改选。</p>
 
     <div class="city-cards" role="listbox" aria-label="选择城市">
       <button
@@ -111,6 +118,7 @@ onMounted(load)
         :disabled="disabled"
         @click="pickCity('')"
       >
+        <span class="cc-flag auto-mark">AUTO</span>
         <b>自动分配</b>
         <span class="city-card-code">不限城市</span>
         <small>按库存最优城市交付</small>
@@ -124,9 +132,12 @@ onMounted(load)
         :disabled="disabled"
         @click="pickCity(item.city_code)"
       >
-        <b>{{ cityPrefix ? `${cityPrefix} — ${item.city_name}` : item.city_name }}</b>
+        <CountryFlag v-if="item.country_code || cityCountryCode" :code="item.country_code || cityCountryCode" :size="20" class="cc-flag" />
+        <b>{{ item.city_name }}</b>
         <span class="city-card-code">{{ item.city_code }}</span>
-        <small>{{ (item.segments || []).length ? `可指定 ${item.segments.length} 个号段` : '不限号段' }}</small>
+        <small v-if="(item.segments || []).length">可指定 {{ item.segments.length }} 个号段</small>
+        <small v-else-if="sharedList">号段随交付自动分配</small>
+        <small v-else>不指定号段</small>
       </button>
     </div>
 
@@ -159,6 +170,7 @@ onMounted(load)
         >{{ segment }}</button>
         <span v-if="!filteredSegments.length && !pinnedSegment" class="segment-empty">没有匹配的号段，换个前缀试试</span>
       </div>
+      <p v-else-if="sharedList" class="city-hint">该城市暂无登记号段，交付时自动分配。</p>
       <p v-else class="city-hint">该城市暂未开放指定号段，交付时自动分配。</p>
     </div>
   </section>
@@ -173,11 +185,15 @@ onMounted(load)
 .city-title{display:inline-flex;align-items:center;gap:5px;color:#2c4338;font-size:11px;font-weight:650}
 .city-head small{color:#829188;font-size:10px}
 .city-cards{display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:8px}
-.city-card{display:grid;gap:3px;padding:10px 12px;border:1px solid #dbe4e1;border-radius:6px;background:#fff;text-align:left;cursor:pointer}
+.city-card{position:relative;display:grid;grid-template-columns:auto 1fr;align-items:center;gap:2px 9px;padding:10px 12px;border:1px solid #dbe4e1;border-radius:8px;background:#fff;text-align:left;cursor:pointer;transition:border-color .16s,background .16s}
+.city-card .cc-flag{grid-row:1/span 3;align-self:center}
+.auto-mark{display:grid;place-items:center;width:20px;height:20px;border-radius:50%;background:#eef4f2;color:#5d8074;font-size:8px;font-weight:700;letter-spacing:.02em}
+.city-card:hover:not(:disabled){border-color:#9ec9b8}
+.city-card.selected:after{content:"";position:absolute;right:9px;top:9px;width:7px;height:4px;border-left:2px solid #227f70;border-bottom:2px solid #227f70;transform:rotate(-45deg)}
 .city-card b{font-size:12px;color:#1d322b;line-height:1.35}
 .city-card-code{color:#6d8177;font-size:10px;font-variant-numeric:tabular-nums;letter-spacing:.02em}
 .city-card small{color:#829188;font-size:10px}
-.city-card.selected{border-color:#2c9b88;background:#e7f6f1;box-shadow:inset 0 0 0 1px #2c9b88}
+.city-card.selected{border-color:#227f70;background:#f6fcfa;box-shadow:inset 0 0 0 1px #227f70}
 .city-card.selected small,.city-card.selected .city-card-code{color:#2c6f60}
 .city-card:disabled{opacity:.55;cursor:not-allowed}
 .city-card.auto b{color:#3c6a5c}

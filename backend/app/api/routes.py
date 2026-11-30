@@ -22,6 +22,7 @@ from app.models import (
 from app.schemas.common import (
     AssignCustomerIn, CaptchaChallengeOut, CompleteRenewalIn, CreateSalesUserIn, CustomerIn, CustomerLineNoteIn, CustomerLineOut, CustomerOut,
     DeliverOrderIn, InviteCodeCreateIn, InviteCodeOut, InviteCodePublicOut, LineIn, LineOut, LoginIn, NotificationOut, OnBehalfOrderIn, OrderIn, RegisterIn,
+    LineResumeIn, LineSuspendIn,
     OrderOut, OrderPageOut, OrderPreviewIn, OrderPreviewOut, PasswordRecoveryIn, ProductOut, PublicProductOut,
     RegionOut, RenewalIn, SalesRegisterIn, SalesReviewIn, TokenOut, UpdateSalesUserIn, UserOut,
     SecurityQuestionsUpdateIn,
@@ -291,6 +292,8 @@ def customer_line_payload(db: Session, line: CustomerLine, cache: dict | None = 
     return {
         "id": line.id,
         "region": region.name if region else "未知地区",
+        # 国家代码给前端画旗帜用：名称可能有"美国-洛杉矶"这类写法，代码更稳
+        "country_code": region.country_code if region else None,
         "ip": line.static_ip,
         "product_id": line.product_id,
         "product_type": product.product_type if product else "未知产品",
@@ -299,9 +302,16 @@ def customer_line_payload(db: Session, line: CustomerLine, cache: dict | None = 
         "periods": periods_cache.get(line.product_id, []) if product else [],
         "line_name": node.name if node else "线路数据待接入",
         "status": line.status,
+        # 两个正交维度：status 说"服务在不在跑"，life_state 说"到期没到期"。
+        # 停用中的线路照样可能是 valid，客户要能一眼看出"是停用，不是过期"。
+        "life_state": "expired" if line.expires_at <= utcnow() else "valid",
+        "is_usable": line.status == "active" and line.expires_at > utcnow(),
+        "suspended_reason": line.suspended_reason if line.status == "disabled" else None,
         "started_at": line.started_at,
         "expires_at": line.expires_at,
         "customer_note": line.customer_note,
+        # 备注标签色（blue/amber/green/purple）；None 表示不设色
+        "note_color": line.note_color,
         "node_link": line.node_link,
         "subscription_url": line.subscription_url,
         "node_qr_data": line.node_qr_data,
@@ -1374,7 +1384,15 @@ def customer_line_note(line_id: int, payload: CustomerLineNoteIn, db: Session = 
         raise HTTPException(status_code=404, detail="线路不存在或无权访问")
     try:
         line.customer_note = payload.customer_note
-        write_audit(db, user, "update_note", "customer_line", line.id)
+        # 颜色只跟着"改了颜色"的请求走：老客户端不传这个字段时保持库里原值，
+        # 避免一次编辑文字把标签色顺手清掉。
+        if "note_color" in payload.model_fields_set:
+            line.note_color = payload.note_color
+        # 备注被清空时颜色一并清掉：没有文字的彩色标签没有意义，只会让人以为还有备注。
+        if not line.customer_note:
+            line.note_color = None
+        write_audit(db, user, "update_note", "customer_line", line.id,
+                    detail=f"备注={'有' if line.customer_note else '空'} 标签色={line.note_color or '-'}")
         db.commit()
         db.refresh(line)
         return customer_line_payload(db, line)
@@ -1991,7 +2009,8 @@ def admin_order_center_options(
 
     # 城市与号段：与客户下单页同一口径（该国有池 1 同步行时只信任池 1），
     # 否则手工清单会把上游买不到的城市带进后台下拉。
-    # 社媒/直播没有自有城市清单，复用住宅位置（shared=True）且不给号段。
+    # 社媒/直播没有自有城市清单，复用住宅的城市与号段（shared=True）：
+    # 三类产品线买的是同一个住宅 IP 货源，只差有没有中转。
     from app.services.city_option_service import city_rows_for
 
     products_payload = [{"id": item.id, "name": item.name, "product_type": item.product_type,
@@ -2015,7 +2034,7 @@ def admin_order_center_options(
                 "country_code": country_code,
                 "city_code": row.city_code,
                 "city_name": row.city_name,
-                "segments": [] if shared else normalize_segments(row.ip_segments),
+                "segments": normalize_segments(row.ip_segments),
                 "shared": shared,
             })
 
@@ -2197,6 +2216,88 @@ def admin_create_resource_order(
     except Exception:
         db.rollback()
         raise
+
+
+@router.post("/admin/lines/{line_id}/suspend", response_model=CustomerLineOut)
+def admin_suspend_line(line_id: int, payload: LineSuspendIn, db: Session = Depends(get_db),
+                       user: User = Depends(require_roles("super_admin", "admin"))):
+    """停用线路：立即不可用（订阅里消失），但**保留数据与入口**，客户随时可以续费。
+
+    为什么要"停用"而不是"删除"：线路被上游回收 / 客户欠费 / 违规封停时，
+    删掉就等于把 IP、节点、中转记录一起丢了，客户想恢复只能重新买一遍，
+    而我们也要重新去上游下一单、重新配中转。停用只是关掉开关。
+
+    不允许停用 ``deleted`` 和 ``pending_transit``：
+    - ``deleted`` 已经是终态；
+    - ``pending_transit`` 是"IP 买了、中转还没配好"，这时候停用会让中转任务
+      找不到它，采购的钱就白花了，应先让中转任务跑完。
+    """
+    line = db.scalar(select(CustomerLine).where(CustomerLine.id == line_id).with_for_update())
+    if not line:
+        raise HTTPException(status_code=404, detail="线路不存在")
+    if line.status == "deleted":
+        raise HTTPException(status_code=409, detail="已删除的线路不能再停用")
+    if line.status == "pending_transit":
+        raise HTTPException(status_code=409, detail="线路正在配置中转，请等配置完成后再停用")
+    if line.status == "disabled":
+        return customer_line_payload(db, line)
+    previous = line.status
+    line.status = "disabled"
+    line.suspended_reason = payload.reason
+    line.suspended_at = utcnow()
+    write_audit(db, user, "suspend_line", "customer_line", line.id,
+                f"停用原因={payload.reason}; 原状态={previous}")
+    customer = db.get(Customer, line.customer_id)
+    if customer and customer.user_id:
+        add_notification(
+            db, customer.user_id, "线路已停用",
+            f"您的线路（{line.static_ip or line_id}）已停用：{payload.reason}。"
+            "续费后会自动恢复使用，详情请联系您的客户经理。",
+            "line",
+        )
+    try:
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
+    db.refresh(line)
+    return customer_line_payload(db, line)
+
+
+@router.post("/admin/lines/{line_id}/resume", response_model=CustomerLineOut)
+def admin_resume_line(line_id: int, payload: LineResumeIn | None = None, db: Session = Depends(get_db),
+                      user: User = Depends(require_roles("super_admin", "admin"))):
+    """人工复效。客户续费时 ``settle_renewal`` 已自动恢复，这里只处理
+    "没收钱但同意放行"的情况（例如误停、内部测试机组恢复）。"""
+    line = db.scalar(select(CustomerLine).where(CustomerLine.id == line_id).with_for_update())
+    if not line:
+        raise HTTPException(status_code=404, detail="线路不存在")
+    if line.status == "deleted":
+        raise HTTPException(status_code=409, detail="已删除的线路不能恢复")
+    if line.status != "disabled":
+        raise HTTPException(status_code=409, detail=f"线路当前状态为 {line.status}，无需恢复")
+    if line.expires_at <= utcnow():
+        # 已过期就不该借"恢复"的名义白用：先续费，再自动回到 active。
+        raise HTTPException(status_code=409, detail="线路已到期，请先续费；续费成功后会自动恢复使用")
+    line.status = "active"
+    line.suspended_reason = None
+    line.suspended_at = None
+    reason = (payload.reason if payload else None) or "人工恢复"
+    write_audit(db, user, "resume_line", "customer_line", line.id, f"恢复原因={reason}")
+    customer = db.get(Customer, line.customer_id)
+    if customer and customer.user_id:
+        add_notification(
+            db, customer.user_id, "线路已恢复",
+            f"您的线路（{line.static_ip or line_id}）已恢复使用，"
+            f"到期时间 {line.expires_at:%Y-%m-%d}。", "line",
+        )
+    try:
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
+    db.refresh(line)
+    return customer_line_payload(db, line)
 
 
 @router.get("/admin/lines/{line_id}/upgrade-options")

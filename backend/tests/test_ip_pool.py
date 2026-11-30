@@ -329,3 +329,93 @@ def test_purchase_registers_assets_and_delivery_marks_in_use(db, monkeypatch):
     assert asset.customer_id == customer.id
     assert asset.line_id is not None
     assert db.scalar(select(SystemLog).where(SystemLog.action == "assets_registered")) is not None
+
+
+# ---------------------------------------------------------------- 到期看板必须是全池口径
+def test_expiring_filter_and_summary_are_global(db):
+    """到期看板从"按当页前端过滤"改成 SQL 过滤后，翻页不再改变数字。
+
+    之前的实现：顶部数量 = 当页里 ≤7 天的条数，点进去也只过滤当页。
+    50 条一页时运营会以为全池只有几条临期，实际可能几十条。
+    """
+    from datetime import timedelta
+
+    def mk(ip, days):
+        db.add(IpAsset(ip=ip, port=0, source="supplier", status="idle",
+                       country_code="US", country_name="美国",
+                       expires_at=None if days is None else datetime.now() + timedelta(days=days)))
+
+    mk("10.0.0.1", 1)    # 临期
+    mk("10.0.0.2", 6)    # 临期
+    mk("10.0.0.3", 20)   # 不临期
+    mk("10.0.0.4", -2)   # 已过期，也算临期
+    mk("10.0.0.5", None)  # 不限期，不算
+    db.commit()
+
+    summary = ip_pool_service.assets_summary(db)
+    assert summary["expiring_7"] == 3
+    assert summary["expiring_3"] == 2  # 1 天内 + 已过期
+
+    # 分页不影响计数：每页 2 条，翻两页拿到的总数和列表一致
+    first = list_assets(db, expiring_days=7, page=1, page_size=2)
+    second = list_assets(db, expiring_days=7, page=2, page_size=2)
+    assert first["total"] == second["total"] == 3
+    assert len(first["items"]) == 2 and len(second["items"]) == 1
+    # 不限期和远处到期的都不该出现
+    assert all(item["expires_at"] is not None for item in first["items"] + second["items"])
+
+
+def test_facets_report_note_colors(db):
+    """标签色分布给前端决定显示哪几枚筛选按钮，必须只统计真实存在且有值的。"""
+    db.add_all([
+        IpAsset(ip="10.1.0.1", port=0, source="supplier", status="idle", note_color="blue"),
+        IpAsset(ip="10.1.0.2", port=0, source="supplier", status="idle", note_color="blue"),
+        IpAsset(ip="10.1.0.3", port=0, source="supplier", status="idle", note_color="purple"),
+        IpAsset(ip="10.1.0.4", port=0, source="supplier", status="idle", note_color=None),
+    ])
+    db.commit()
+    colors = {item["value"]: item["count"] for item in ip_pool_service.distinct_facets(db)["note_colors"]}
+    assert colors == {"blue": 2, "amber": 0, "green": 0, "purple": 1}
+
+
+def test_set_note_color_rejects_unknown_value(db):
+    """标签色白名单在服务层再挡一次：脚本/定时任务绕过了 FastAPI 校验也不能写脏值。"""
+    asset = IpAsset(ip="10.2.0.1", port=0, source="supplier", status="idle")
+    db.add(asset)
+    db.commit()
+
+    ip_pool_service.set_note_color(db, asset, "purple")
+    db.commit()
+    assert db.get(IpAsset, asset.id).note_color == "purple"
+
+    ip_pool_service.set_note_color(db, asset, None)
+    db.commit()
+    assert db.get(IpAsset, asset.id).note_color is None
+
+    with pytest.raises(IpPoolError):
+        ip_pool_service.set_note_color(db, asset, "red")
+
+
+def test_list_assets_filters_by_note_color(db):
+    """标签色筛选必须真的进 WHERE。
+
+    回归用例：这一行曾经漏写，参数透传了但列表没过滤，
+    前端按钮高亮、结果没变，属于最难被发现的"静默失效"。
+    """
+    db.add_all([
+        IpAsset(ip="10.3.0.1", port=0, source="supplier", status="idle", note_color="blue"),
+        IpAsset(ip="10.3.0.2", port=0, source="supplier", status="idle", note_color="blue"),
+        IpAsset(ip="10.3.0.3", port=0, source="supplier", status="idle", note_color="purple"),
+        IpAsset(ip="10.3.0.4", port=0, source="supplier", status="idle", note_color=None),
+    ])
+    db.commit()
+
+    blue = list_assets(db, note_color="blue")
+    assert blue["total"] == 2
+    assert {item["note_color"] for item in blue["items"]} == {"blue"}
+
+    purple = list_assets(db, note_color="purple")
+    assert purple["total"] == 1
+
+    # 不传就不筛
+    assert list_assets(db)["total"] == 4

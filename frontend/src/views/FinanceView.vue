@@ -284,8 +284,8 @@ onMounted(load)
         <div v-if="loading" class="finance-loading" aria-label="财务数据加载中"><span v-for="n in 5" :key="n"></span></div>
         <template v-else-if="tab === 'overview'">
           <section class="finance-summary" aria-label="今日财务概览">
-            <article><span>今日实收</span><strong>{{ totalLabel(currentTotals.cash_received_cents) }}</strong><small>在线及线下到账，不含余额内部划转</small></article>
-            <article><span>今日销售额</span><strong>{{ totalLabel(currentTotals.sales_cents) }}</strong><small>已收订单金额，扣除已登记退款</small></article>
+            <article data-accent="brand"><span>今日实收</span><strong>{{ totalLabel(currentTotals.cash_received_cents) }}</strong><small>在线及线下到账，不含余额内部划转</small></article>
+            <article data-accent="good"><span>今日销售额</span><strong>{{ totalLabel(currentTotals.sales_cents) }}</strong><small>已收订单金额，扣除已登记退款</small></article>
             <article><span>今日新增客户</span><strong>{{ currentTotals.new_customers || 0 }}</strong><small>已注册客户账号</small></article>
             <article><span>今日新增销售</span><strong>{{ currentTotals.new_sales || 0 }}</strong><small>销售 / 代理账号</small></article>
           </section>
@@ -397,11 +397,19 @@ onMounted(load)
 .finance-loading span:nth-child(n+5){grid-column:span 2;height:260px}
 @keyframes finance-skeleton{to{background:#edf2ef}}
 .finance-summary{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));margin-bottom:14px;border:1px solid #dce5e1;border-radius:5px;background:#fff}
-.finance-summary article{display:grid;gap:5px;min-width:0;padding:14px 16px;border-right:1px solid #e6ece9}
+.finance-summary article{display:grid;gap:5px;min-width:0;padding:14px 16px;border-right:1px solid #e6ece9;position:relative}
 .finance-summary article:last-child{border:0}
 .finance-summary article>span{color:#71847c;font-size:10px}
 .finance-summary strong{color:#245f48;font-size:21px;font-variant-numeric:tabular-nums}
 .finance-summary small{color:#819087;font-size:9px;line-height:1.45}
+/* 实收与销售额是「今天最该盯的两个数」，用左侧色条 + 底色跟其余两格拉开层级 */
+.finance-summary article[data-accent]{padding-left:20px}
+.finance-summary article[data-accent]:before{content:"";position:absolute;left:0;top:0;bottom:0;width:3px}
+.finance-summary article[data-accent="brand"]{background:#f8fbfa}
+.finance-summary article[data-accent="brand"]:before{background:#227f70}
+.finance-summary article[data-accent="brand"] strong{color:#14584b}
+.finance-summary article[data-accent="good"]{background:#f8fcf9}
+.finance-summary article[data-accent="good"]:before{background:#3f9788}
 .finance-section{min-width:0;margin-bottom:14px;padding:15px;border:1px solid #dce5e1;border-radius:5px;background:#fff}
 .section-head{display:flex;align-items:flex-start;justify-content:space-between;gap:12px;margin-bottom:13px}
 .section-head h2{margin:0;color:#22352e;font-size:15px;line-height:1.35}
