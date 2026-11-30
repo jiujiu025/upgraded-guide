@@ -284,3 +284,24 @@ def test_outreach_queue_includes_expired_lines(api):
     ids = {item["line_id"] for item in items}
     assert expired_line.id in ids
     assert active_line.id in ids
+
+
+def test_order_center_pagination_replaces_hard_limit(api):
+    """订单中心原来是 limit(1000) 硬截断 + 前端 slice(0,50)，
+    实际只能看到 50 条且无法翻页。这里钉住分页行为。
+
+    不传 page 仍返回数组（有老调用方按数组解析），传 page 才给分页对象。
+    """
+    client = api
+    headers = login(client, "admin", ADMIN_PASSWORD)
+
+    legacy = client.get("/api/admin/order-center/orders", headers=headers)
+    assert legacy.status_code == 200
+    assert isinstance(legacy.json(), list)
+
+    paged = client.get("/api/admin/order-center/orders", params={"page": 1, "page_size": 5}, headers=headers)
+    assert paged.status_code == 200
+    body = paged.json()
+    assert body["page"] == 1 and body["page_size"] == 5
+    assert "total" in body and "status_counts" in body
+    assert len(body["items"]) <= 5

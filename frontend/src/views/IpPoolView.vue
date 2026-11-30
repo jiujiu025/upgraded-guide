@@ -7,6 +7,7 @@ import {
   Square, SquareCheck, Tag, Upload, X,
 } from 'lucide-vue-next'
 import CountryFlag from '../components/CountryFlag.vue'
+import TablePager from '../components/TablePager.vue'
 import {
   assignIpAsset, bulkCreateIps, createManualIp, disableIpAsset, enableIpAsset,
   forwardIpAssets, getIpAssets, getIpPoolFacets, getIpPoolSummary, getTransitPanels,
@@ -479,11 +480,16 @@ onMounted(load)
     </div>
     <p v-if="onlyDue && !visibleAssets.length" class="ip-empty">本页没有 7 天内到期的 IP。翻下一页或取消过滤。</p>
 
-    <div v-if="pageCount > 1" class="ip-pager">
-      <button class="ip-ghost" type="button" :disabled="page <= 1" @click="page -= 1; load()">上一页</button>
-      <span>{{ page }} / {{ pageCount }}</span>
-      <button class="ip-ghost" type="button" :disabled="page >= pageCount" @click="page += 1; load()">下一页</button>
-    </div>
+    <!-- 统一翻页条：IP 多的时候只有上一页/下一页要点几十次 -->
+    <TablePager
+      v-if="total"
+      :page="page"
+      :total="total"
+      :page-size="pageSize"
+      :count="visibleAssets.length"
+      unit="个 IP"
+      @change="(next) => { page = next; load() }"
+    />
 
     <div v-if="forwardOpen" class="ip-dialog" role="dialog" aria-modal="true" aria-label="转发到面板">
       <div class="ip-card">

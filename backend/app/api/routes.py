@@ -2162,12 +2162,45 @@ def admin_subscriptions(
 
 
 @router.get("/admin/order-center/orders")
-def admin_order_center_orders(response: Response, db: Session = Depends(get_db), user: User = Depends(require_roles("super_admin", "admin"))):
-    rows = db.execute(select(Order, Customer.name).join(Customer, Customer.id == Order.customer_id)
-                      .order_by(Order.created_at.desc()).limit(1001)).all()
-    rows = cap_rows(response, rows, 1000)
-    return [{**{column.name: getattr(order, column.name) for column in Order.__table__.columns},
-             "customer_name": customer_name} for order, customer_name in rows]
+def admin_order_center_orders(
+    response: Response,
+    page: int | None = Query(default=None, ge=1),
+    page_size: int = Query(default=50, ge=1, le=200),
+    status: str | None = Query(default=None, max_length=30),
+    keyword: str | None = Query(default=None, max_length=80),
+    db: Session = Depends(get_db),
+    user: User = Depends(require_roles("super_admin", "admin")),
+):
+    """订单中心列表。
+
+    **原来是 limit(1000) 硬截断**：订单破千后老订单在界面上彻底消失，
+    前端还额外 slice(0,50)，实际只看到 50 条且没有任何翻页提示。
+    现在改成服务端分页；不传 ``page`` 时保持旧的数组返回（有调用方按数组解析）。
+    """
+    query = select(Order, Customer.name).join(Customer, Customer.id == Order.customer_id)
+    if status:
+        query = query.where(Order.status == status)
+    if keyword and keyword.strip():
+        like = f"%{keyword.strip()}%"
+        # 订单号是运营最常拿着的凭据；客户名也一并搜，免得先去客户页查 id
+        query = query.where(or_(Order.order_no.ilike(like), Customer.name.ilike(like)))
+    query = query.order_by(Order.created_at.desc(), Order.id.desc())
+
+    if page is None:
+        rows = db.execute(query.limit(1001)).all()
+        rows = cap_rows(response, rows, 1000)
+        return [{**{column.name: getattr(order, column.name) for column in Order.__table__.columns},
+                 "customer_name": customer_name} for order, customer_name in rows]
+
+    total = db.scalar(select(func.count()).select_from(query.order_by(None).subquery())) or 0
+    rows = db.execute(query.offset((page - 1) * page_size).limit(page_size)).all()
+    status_rows = db.execute(select(Order.status, func.count()).group_by(Order.status)).all()
+    return {
+        "items": [{**{column.name: getattr(order, column.name) for column in Order.__table__.columns},
+                   "customer_name": customer_name} for order, customer_name in rows],
+        "total": total, "page": page, "page_size": page_size,
+        "status_counts": {status_: int(count) for status_, count in status_rows},
+    }
 
 
 @router.post("/admin/order-center/orders", status_code=201)

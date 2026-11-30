@@ -1,6 +1,7 @@
 <script setup>
 import BrandLogo from '../components/BrandLogo.vue'
 import LineUpgradeDialog from '../components/LineUpgradeDialog.vue'
+import TablePager from '../components/TablePager.vue'
 import { computed, onMounted, reactive, ref, watch } from 'vue'
 import { AlertTriangle, ArrowDownUp, Boxes, CalendarDays, Check, CircleDollarSign, Clock3, Database, FilePlus2, Filter, LogOut, Menu, PackageSearch, RefreshCw, ShieldOff, Users, X } from 'lucide-vue-next'
 import { useRoute, useRouter } from 'vue-router'
@@ -252,10 +253,50 @@ async function loadOptions() {
 // 这里据此提示用户"只看到前 N 条"，避免把不完整当完整。
 const truncated = reactive({ orders: false, subscriptions: false })
 
+// 订单分页：后端原来是 limit(1000) 硬截断，破千后老订单在界面上直接消失。
+// 现在走服务端分页，"共 N 条"与页码才是真的。
+const orderPage = ref(1)
+const orderPageSize = 50
+const orderTotal = ref(0)
+const orderStatusCounts = ref({})
+const orderStatus = ref('')
+const orderKeyword = ref('')
+// 状态选项取全量分布：分页后当页可能没有某个状态，用"当页出现过的"拼下拉会缺项
+const orderStatusOptions = computed(() => Object.keys(orderStatusCounts.value).sort())
+
+// 改筛选就回第一页重拉，否则会出现"筛了但还停在第 8 页"的空列表
+let orderFilterTimer
+watch([orderStatus, orderKeyword], () => {
+  clearTimeout(orderFilterTimer)
+  orderFilterTimer = setTimeout(() => {
+    orderPage.value = 1
+    loadOrders()
+  }, 300)
+})
+
 async function loadOrders() {
-  const response = await getAdminOrderCenterOrders()
-  orders.value = response.data
+  const response = await getAdminOrderCenterOrders({
+    page: orderPage.value,
+    page_size: orderPageSize,
+    status: orderStatus.value || undefined,
+    keyword: orderKeyword.value.trim() || undefined,
+  })
+  const data = response.data
+  if (Array.isArray(data)) {
+    // 老形态兜底：后端未升级时仍按数组处理，不让页面直接白屏
+    orders.value = data
+    orderTotal.value = data.length
+  } else {
+    orders.value = data.items || []
+    orderTotal.value = data.total || 0
+    orderStatusCounts.value = data.status_counts || {}
+  }
   truncated.orders = response.headers?.['x-result-truncated'] === 'true'
+}
+
+function changeOrderPage(next) {
+  orderPage.value = next
+  loadOrders()
 }
 async function loadSubscriptions() {
   const params = Object.fromEntries(Object.entries(filters).filter(([, value]) => value !== ''))
@@ -403,7 +444,7 @@ onMounted(load)
             <section class="table-section">
               <div class="section-title"><div><h2>已开通线路</h2><p>仅显示已实际创建的客户线路，待付款订单不会出现在此处。</p><em v-if="truncated.subscriptions" class="truncate-hint">已达 2000 条上限，仅显示前 2000 条；请用上方筛选缩小范围</em></div><span>{{ subscriptions.length }} 条记录</span></div>
               <div v-if="!subscriptions.length" class="empty-state"><CalendarDays :size="22" /><b>没有符合条件的线路</b><span>调整客户、产品或到期时间筛选条件。</span></div>
-              <div v-else class="table-wrap subscription-table"><table><thead><tr><th>客户</th><th>线路产品</th><th>来源</th><th>IP / 资源</th><th>状态</th><th>开通时间</th><th>到期时间</th><th>操作</th></tr></thead><tbody><tr v-for="line in subscriptions" :key="line.id"><td><b>{{ line.customer_name }}</b><small>客户 #{{ line.customer_id }}</small></td><td><b>{{ line.product_name }}</b><small>线路 #{{ line.id }}</small></td><td><span class="source-label" :data-source="line.source_type">{{ line.source_type === 'resource_pool' ? '资源池 1' : '玖玖云' }}</span></td><td>{{ line.static_ip || '—' }}</td><td><span class="state-label" :data-tone="stateTone(line.status)">{{ stateLabel(line.status) }}</span></td><td>{{ formatDate(line.started_at) }}</td><td><b>{{ formatDate(line.expires_at) }}</b></td><td><button type="button" class="upgrade-button" :disabled="line.status !== 'active'" @click="openUpgrade(line)">升级</button></td></tr></tbody></table></div>
+              <div v-else class="table-wrap subscription-table"><table><thead><tr><th class="idx-column">#</th><th>客户</th><th>线路产品</th><th>来源</th><th>IP / 资源</th><th>状态</th><th>开通时间</th><th>到期时间</th><th>操作</th></tr></thead><tbody><tr v-for="(line, index) in subscriptions" :key="line.id"><td class="idx-column">{{ index + 1 }}</td><td><b>{{ line.customer_name }}</b><small>客户 #{{ line.customer_id }}</small></td><td><b>{{ line.product_name }}</b><small>线路 #{{ line.id }}</small></td><td><span class="source-label" :data-source="line.source_type">{{ line.source_type === 'resource_pool' ? '资源池 1' : '玖玖云' }}</span></td><td>{{ line.static_ip || '—' }}</td><td><span class="state-label" :data-tone="stateTone(line.status)">{{ stateLabel(line.status) }}</span></td><td>{{ formatDate(line.started_at) }}</td><td><b>{{ formatDate(line.expires_at) }}</b></td><td><button type="button" class="upgrade-button" :disabled="line.status !== 'active'" @click="openUpgrade(line)">升级</button></td></tr></tbody></table></div>
             </section>
           </template>
 
@@ -510,9 +551,21 @@ onMounted(load)
           </template>
 
             <section v-if="activeTab !== 'subscriptions'" class="table-section recent-orders">
-              <div class="section-title"><div><h2>最近订单</h2><p>资源池订单需完成支付、管理员审批、沙箱及补偿流程后才能接入自动采购。</p><em v-if="truncated.orders" class="truncate-hint">已达 1000 条上限，仅显示最近的 1000 条</em></div><span>{{ orders.length }} 条</span></div>
+              <div class="section-title"><div><h2>订单列表</h2><p>资源池订单需完成支付、管理员审批、沙箱及补偿流程后才能接入自动采购。</p><em v-if="truncated.orders" class="truncate-hint">已达 1000 条上限，仅显示最近的 1000 条</em></div><span>共 {{ orderTotal }} 条</span></div>
+              <!-- 筛选：订单号是运营最常拿的凭据，客户名一并搜 -->
+              <div class="order-filters">
+                <select v-model="orderStatus">
+                  <option value="">全部状态</option>
+                  <option v-for="value in orderStatusOptions" :key="value" :value="value">
+                    {{ stateLabel(value) }}（{{ orderStatusCounts[value] }}）
+                  </option>
+                </select>
+                <input v-model="orderKeyword" placeholder="订单号 / 客户名" maxlength="80" />
+              </div>
               <div v-if="!orders.length" class="empty-state"><PackageSearch :size="22" /><b>还没有订单</b><span>创建订单后会在此记录客户、价格与处理状态。</span></div>
-              <div v-else class="table-wrap order-table"><table><thead><tr><th>订单编号</th><th>客户</th><th>产品 / 国家</th><th>来源</th><th>订单性质</th><th>数量</th><th>售价</th><th>成本快照</th><th>状态</th></tr></thead><tbody><tr v-for="order in orders.slice(0, 50)" :key="order.id"><td><b>{{ order.order_no }}</b><small>{{ formatDateTime(order.created_at) }}</small></td><td>{{ order.customer_name }}</td><td><b>{{ order.product_name }}</b><small>{{ order.region_name || '—' }}</small></td><td><span class="source-label" :data-source="order.source_type">{{ order.source_type === 'resource_pool' ? '资源池 1' : '玖玖云' }}</span></td><td><span class="nature-label" :data-nature="orderNature(order).kind" :title="orderNature(order).hint">{{ orderNature(order).label }}</span></td><td>{{ order.quantity }}</td><td>{{ money(order.total_amount) }}</td><td>{{ order.supplier_cost == null ? '—' : money(order.supplier_cost, 4) }}</td><td><span class="state-label" :data-tone="stateTone(order.status)">{{ stateLabel(order.status) }}</span></td></tr></tbody></table></div>
+              <div v-else class="table-wrap order-table"><table><thead><tr><th class="idx-column">#</th><th>订单编号</th><th>客户</th><th>产品 / 国家</th><th>来源</th><th>订单性质</th><th>数量</th><th>售价</th><th>成本快照</th><th>状态</th></tr></thead><tbody><tr v-for="(order, index) in orders" :key="order.id"><td class="idx-column">{{ (orderPage - 1) * orderPageSize + index + 1 }}</td><td><b>{{ order.order_no }}</b><small>{{ formatDateTime(order.created_at) }}</small></td><td>{{ order.customer_name }}</td><td><b>{{ order.product_name }}</b><small>{{ order.region_name || '—' }}</small></td><td><span class="source-label" :data-source="order.source_type">{{ order.source_type === 'resource_pool' ? '资源池 1' : '玖玖云' }}</span></td><td><span class="nature-label" :data-nature="orderNature(order).kind" :title="orderNature(order).hint">{{ orderNature(order).label }}</span></td><td>{{ order.quantity }}</td><td>{{ money(order.total_amount) }}</td><td>{{ order.supplier_cost == null ? '—' : money(order.supplier_cost, 4) }}</td><td><span class="state-label" :data-tone="stateTone(order.status)">{{ stateLabel(order.status) }}</span></td></tr></tbody></table>
+                <TablePager :page="orderPage" :total="orderTotal" :page-size="orderPageSize" :count="orders.length" unit="笔订单" @change="changeOrderPage" />
+              </div>
             </section>
         </template>
       </main>
@@ -624,7 +677,14 @@ tbody tr:hover{background:#f8fbf9}td b,td small{display:block}td small{margin-to
 @media(max-width:1100px){.filter-bar{grid-template-columns:repeat(3,minmax(0,1fr))}.create-layout{grid-template-columns:minmax(0,1fr) 210px}}
 @media(max-width:800px){.order-center-shell{display:block}.order-center-shell .workspace-sidebar{position:fixed}.order-center-shell .workspace-header{height:76px;padding:0 18px}.order-content{padding:18px}.create-layout{grid-template-columns:1fr}.order-side-panel{grid-template-columns:repeat(3,minmax(0,1fr));gap:8px}.order-side-panel>div{padding:9px 6px;border:1px solid #e0e8e4;border-radius:5px}.order-side-panel p{grid-column:1/-1;margin:0}.table-wrap{overflow:visible;border:0}.table-wrap table,.table-wrap tbody,.table-wrap tr,.table-wrap td{display:block;width:100%}.table-wrap thead{display:none}.table-wrap tr{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;margin:0 0 9px;padding:12px;border:1px solid #dfe7e3;border-radius:5px;background:#fff}.table-wrap td{height:auto;min-width:0;padding:0;border:0;white-space:normal;overflow-wrap:anywhere}.table-wrap td::before{display:block;margin-bottom:3px;color:#82918a;font-size:9px;content:attr(data-label)}}
 @media(max-width:520px){.order-content{padding:14px}.order-header{padding:0 14px}.order-header h1{font-size:19px}.purchase-guard{font-size:0;padding:8px}.purchase-guard svg{flex:none}.order-tabs button{padding:0 9px;font-size:11px}.subscription-summary div{padding:11px 9px}.subscription-summary b{font-size:17px}.filter-bar{grid-template-columns:1fr 1fr;padding:10px}.filter-bar label:first-child,.filter-bar button{grid-column:1/-1}.order-form{grid-template-columns:1fr}.step-grid{grid-template-columns:1fr}.step-head small{display:none}.field-wide{grid-column:auto}.price-summary{grid-template-columns:1fr 1fr}.order-side-panel{grid-template-columns:1fr}.order-side-panel p{grid-column:auto}.table-section,.form-panel{padding:13px}.table-wrap tr{grid-template-columns:1fr}.order-skeleton{grid-template-columns:repeat(2,minmax(0,1fr))}.order-skeleton span:nth-child(n+5){grid-column:span 2}}
-@media(max-width:800px){.subscription-table td:nth-child(1)::before{content:'客户'}.subscription-table td:nth-child(2)::before{content:'线路产品'}.subscription-table td:nth-child(3)::before{content:'来源'}.subscription-table td:nth-child(4)::before{content:'IP / 资源'}.subscription-table td:nth-child(5)::before{content:'状态'}.subscription-table td:nth-child(6)::before{content:'开通时间'}.subscription-table td:nth-child(7)::before{content:'到期时间'}.subscription-table td:nth-child(8)::before{content:'操作'}.order-table td:nth-child(1)::before{content:'订单编号'}.order-table td:nth-child(2)::before{content:'客户'}.order-table td:nth-child(3)::before{content:'产品 / 国家'}.order-table td:nth-child(4)::before{content:'来源'}.order-table td:nth-child(5)::before{content:'订单性质'}.order-table td:nth-child(6)::before{content:'数量'}.order-table td:nth-child(7)::before{content:'售价'}.order-table td:nth-child(8)::before{content:'成本快照'}.order-table td:nth-child(9)::before{content:'状态'}}
+@media(max-width:800px){.subscription-table td:nth-child(1)::before{content:'客户'}.subscription-table td:nth-child(2)::before{content:'线路产品'}.subscription-table td:nth-child(3)::before{content:'来源'}.subscription-table td:nth-child(4)::before{content:'IP / 资源'}.subscription-table td:nth-child(5)::before{content:'状态'}.subscription-table td:nth-child(6)::before{content:'开通时间'}.subscription-table td:nth-child(7)::before{content:'到期时间'}.subscription-table td:nth-child(8)::before{content:'操作'}/* 订单筛选栏：和表格同宽，输入框占剩余空间 */
+.order-filters{display:flex;gap:9px;margin:0 0 10px;flex-wrap:wrap}
+.order-filters select{min-width:170px;height:36px;padding:0 30px 0 10px;border:1px solid #cfdad7;border-radius:6px;background:#fff;color:#22352e;font-family:inherit;font-size:12px}
+.order-filters input{flex:1;min-width:180px;height:36px;padding:0 11px;border:1px solid #cfdad7;border-radius:6px;background:#fff;font-family:inherit;font-size:12px}
+.order-filters input:focus{outline:2px solid #6cc4b4;outline-offset:1px;border-color:#7fc4b5}
+.idx-column{width:38px;color:#93a29d;font-size:11px;font-variant-numeric:tabular-nums;text-align:right}
+th.idx-column{font-weight:600}
+.order-table td:nth-child(1)::before{content:'订单编号'}.order-table td:nth-child(2)::before{content:'客户'}.order-table td:nth-child(3)::before{content:'产品 / 国家'}.order-table td:nth-child(4)::before{content:'来源'}.order-table td:nth-child(5)::before{content:'订单性质'}.order-table td:nth-child(6)::before{content:'数量'}.order-table td:nth-child(7)::before{content:'售价'}.order-table td:nth-child(8)::before{content:'成本快照'}.order-table td:nth-child(9)::before{content:'状态'}}
 @media(max-width:800px){.order-center-shell .workspace-brand button{color:#253932}}
 @media(prefers-reduced-motion:reduce){.order-skeleton span,.spin{animation:none}.refresh-button,.submit-order{transition:none}}
 </style>
