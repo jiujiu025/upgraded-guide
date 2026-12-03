@@ -1131,6 +1131,8 @@ function toggleLineMenu(line, event) {
     lineMenu.value = null;
     return;
   }
+  // 触发按钮加了 aria-label="更多选项"：可见文案是「更多」，光靠文字在
+  // 表格里和别的按钮不好区分，辅助技术也读不出这是行尾的菜单入口。
   const rect = event.currentTarget.getBoundingClientRect();
   const width = 176;
   const height = 156;
@@ -1842,6 +1844,7 @@ onMounted(load);
                   <button
                     class="line-op more"
                     :class="{ active: lineMenu?.line.id === line.id }"
+                    aria-label="更多选项"
                     :aria-expanded="lineMenu?.line.id === line.id"
                     @click.stop="toggleLineMenu(line, $event)"
                   >更多<ChevronDown :size="12" /></button>

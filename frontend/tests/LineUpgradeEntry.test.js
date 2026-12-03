@@ -91,8 +91,8 @@ describe('线路更多选项 · 升级', () => {
 
     const menu = document.querySelector('.line-menu')
     expect(menu).toBeTruthy()
-    expect(menu.textContent).toContain('查看线路详情')
-    expect(menu.textContent).toContain('续费这条线路')
+    // 「详情」「续费」已经摊在行上，菜单里只留低频动作，避免同一件事两个入口
+    expect(menu.textContent).toContain('查看交付凭据')
     expect(menu.textContent).toContain('升级线路')
     expect(menu.textContent).toContain('视频专线 / 直播专线')
   })

@@ -61,7 +61,8 @@ describe('CitySegmentPicker', () => {
     const cards = wrapper.findAll('.city-card')
     // 自动分配 + 两个城市
     expect(cards).toHaveLength(3)
-    expect(cards[1].text()).toContain('美国 — 洛杉矶')
+    // 国家不再拼进城市名：卡片靠左侧旗帜国旗区分，城市名只留城市本身
+    expect(cards[1].text()).toContain('洛杉矶')
     expect(cards[1].text()).toContain('LAX')
 
     const chips = wrapper.findAll('.segment-list button')

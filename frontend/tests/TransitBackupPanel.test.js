@@ -66,12 +66,15 @@ describe('TransitBackupPanel', () => {
     const wrapper = mount(TransitBackupPanel, { props: { panels } })
     await flushPromises()
 
+    // 备份分了 V1（整库快照）/ V2（结构化）两种格式，默认走 V2：
+    // V1 恢复会换掉目标面板的登录账号，不能是默认动作。
     await wrapper.find('.tb-create select').setValue('2')
-    await button(wrapper, '立即备份').trigger('click')
+    await button(wrapper, 'V2 备份').trigger('click')
     await flushPromises()
 
     expect(api.createTransitBackup).toHaveBeenCalledWith(2)
-    expect(wrapper.text()).toContain('已备份')
+    expect(wrapper.text()).toContain('V2 备份完成')
+    expect(wrapper.text()).toContain('34 条入站')
   })
 
   it('恢复先预检，显示端口冲突与将新建数量', async () => {

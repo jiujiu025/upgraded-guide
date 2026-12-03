@@ -70,7 +70,9 @@ describe('客户中心内选购', () => {
     await flushPromises()
 
     expect(api.getCatalog).toHaveBeenCalled()
-    expect(wrapper.text()).toContain('在本页完成选购')
+    // 头图文案换了，但要求没变：选购就在本页完成，不把人送到官网 /buy
+    expect(wrapper.text()).toContain('选好线路，下单后直接进入订单详情')
+    expect(wrapper.find('.client-buy').exists()).toBe(true)
     expect(wrapper.text()).toContain('静态住宅IP')
     expect(wrapper.text()).toContain('美国')
   })
@@ -83,12 +85,16 @@ describe('客户中心内选购', () => {
       },
     })
     const wrapper = mount(WorkspaceView)
+    // 城市清单是选完产品、拿到 productId 之后才请求的，
+    // 所以要多等一拍的微任务，才能看到城市卡片。
+    await flushPromises()
     await flushPromises()
     // 算价是 250ms 防抖，等它跑完 submit 才是可点的
     await new Promise((resolve) => setTimeout(resolve, 320))
     await flushPromises()
 
-    const cityCard = wrapper.findAll('.city-card').find((item) => item.text().includes('美国 — 洛杉矶'))
+    // 卡片上的城市名去掉了国家前缀，靠左侧旗帜区分国家
+    const cityCard = wrapper.findAll('.city-card').find((item) => item.text().includes('洛杉矶'))
     expect(cityCard).toBeTruthy()
     await cityCard.trigger('click')
     await flushPromises()
@@ -97,7 +103,9 @@ describe('客户中心内选购', () => {
     await segment.trigger('click')
     await flushPromises()
 
-    await wrapper.find('.buy-submit').trigger('click')
+    const submit = wrapper.find('.buy-submit')
+    expect(submit.attributes('disabled')).toBeUndefined()
+    await submit.trigger('click')
     await flushPromises()
 
     expect(api.createCustomerOrder).toHaveBeenCalledWith(expect.objectContaining({
@@ -109,7 +117,7 @@ describe('客户中心内选购', () => {
     const wrapper = mount(WorkspaceView)
     await flushPromises()
 
-    const cards = wrapper.findAll('.product-grid button')
+    const cards = wrapper.findAll('.product-card')
     expect(cards).toHaveLength(4)
     const labels = cards.map((item) => item.text())
     expect(labels[0]).toContain('静态住宅IP')
@@ -117,8 +125,10 @@ describe('客户中心内选购', () => {
     expect(labels[2]).toContain('手机直播专线')
     expect(labels[3]).toContain('电脑直播专线')
 
-    // 社媒在这个 fixture 里没有商品，卡片要标出来而不是给一个空列表
-    expect(labels[1]).toContain('0 个国家/地区')
+    // 社媒在这个 fixture 里没有商品，卡片要标出来（0 个国家）并且不可点，
+    // 而不是给一个空列表
+    expect(labels[1]).toContain('0 个国家')
+    expect(cards[1].attributes('disabled')).toBeDefined()
 
     // 选手机直播后，国家列表来自该产品，规格固定为手机
     const mobile = cards.find((item) => item.text().includes('手机直播专线'))

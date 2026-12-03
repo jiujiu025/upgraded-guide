@@ -172,12 +172,14 @@ describe('TransitPanelsView', () => {
     expect(payload.is_enabled).toBe(true)
   })
 
-  it('国家映射可以按组筛选', async () => {
+  it('国家映射可以按洲筛选', async () => {
+    // 筛选维度从 group_code 换成了大洲：运营说"东南亚那一批"指的是洲，
+    // 组代码（us/hk）是他们不关心的内部细节。这里锁住洲的切分与点击后的过滤。
     api.getTransitRoutes.mockResolvedValue({
       data: [
-        { country_code: 'US', group_code: 'us', is_enabled: true, note: null },
-        { country_code: 'DE', group_code: 'us', is_enabled: true, note: null },
-        { country_code: 'VN', group_code: 'hk', is_enabled: true, note: null },
+        { country_code: 'US', group_code: 'us', continent: 'north_america', is_enabled: true, note: null },
+        { country_code: 'DE', group_code: 'us', continent: 'europe', is_enabled: true, note: null },
+        { country_code: 'VN', group_code: 'hk', continent: 'asia', is_enabled: true, note: null },
       ],
     })
     const wrapper = mount(TransitPanelsView)
@@ -187,11 +189,12 @@ describe('TransitPanelsView', () => {
     await flushPromises()
 
     const chips = wrapper.findAll('.tp-route-chips button')
-    expect(chips.map((item) => item.text())).toEqual(['全部 3', 'hk 1', 'us 2'])
+    // 顺序按 CONTINENT_ORDER（亚洲 → 欧洲 → … → 其他），只列实际有国家的洲
+    expect(chips.map((item) => item.text())).toEqual(['全部 3', '亚洲 1', '欧洲 1', '北美洲 1'])
 
-    await chips[1].trigger('click')
+    await chips[2].trigger('click')
     await flushPromises()
-    expect(wrapper.findAll('.tp-country').map((item) => item.text())).toEqual(['VN'])
+    expect(wrapper.findAll('.tp-country').map((item) => item.text())).toEqual(['DE'])
   })
 
   it('给国家点名面板时只列同组机器', async () => {
