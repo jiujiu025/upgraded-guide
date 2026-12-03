@@ -708,3 +708,120 @@ def test_export_tries_24x_path_first(monkeypatch):
     assert suffix == ".db"
     assert len(seen) == 1
     assert seen[0].endswith("/server/getDb")
+
+
+# ---------------------------------------------------------------- V1 三个已修 bug 的回归
+def test_v1_rollback_snapshot_survives_restore_failure(api, monkeypatch):
+    """导入失败时，回滚点记录必须还在。
+
+    原来没有 commit：失败后路由层 db.rollback() 会把回滚点记录一起撤掉，
+    文件躺在磁盘上但台账里查不到 —— 而"导入失败"正是最需要回滚点的时刻。
+    """
+    from app.services.xui_client import XuiError
+
+    panel = FakePanel()
+    monkeypatch.setattr(transit_service, "XuiClient", lambda *a, **k: panel)
+
+    client = api["client"]
+    headers = login(client)
+    created = client.post(f"/api/admin/transit/vps/{api['source'].id}/backups/v1", headers=headers)
+    backup_id = created.json()["id"]
+    api["target"].is_enabled = True
+    api["db"].commit()
+
+    # 让导入炸掉
+    monkeypatch.setattr(panel, "import_database",
+                        lambda *a, **k: (_ for _ in ()).throw(XuiError("面板重启中")))
+
+    response = client.post(f"/api/admin/transit/backups/{backup_id}/restore-v1",
+                           json={"target_vps_id": api["target"].id, "confirm_overwrite": True},
+                           headers=headers)
+    assert response.status_code == 502
+
+    listed = client.get("/api/admin/transit/backups", headers=headers).json()
+    rollback = [item for item in listed if "前置快照" in (item["note"] or "")]
+    assert rollback, "恢复失败后回滚点记录必须还在，否则没法用它救回来"
+    # 文件也要真的在
+    assert (api["tmp"] / "backups" / rollback[0]["filename"]).exists()
+
+
+def test_v1_restore_syncs_credentials_from_source(api, monkeypatch):
+    """整库覆盖后必须同步平台里的凭据。
+
+    目标面板的密码变成了源面板的，但 transit_vps 里还是旧密码，
+    之后所有自动操作都会登录失败，报错是"账号密码错误"，很容易被当成面板坏了。
+    """
+    panel = FakePanel()
+    monkeypatch.setattr(transit_service, "XuiClient", lambda *a, **k: panel)
+
+    client = api["client"]
+    headers = login(client)
+    created = client.post(f"/api/admin/transit/vps/{api['source'].id}/backups/v1", headers=headers)
+    backup_id = created.json()["id"]
+
+    # 造真实加密过的凭据（scope 带机器名，必须按规矩来，否则解密直接拒）
+    from app.services.transit_credentials import encrypt_transit_secret
+
+    api["source"].encrypted_password = encrypt_transit_secret(
+        "source-pwd", scope=f"transit:{api['source'].name}:password")
+    api["source"].username = "source-admin"
+    api["target"].encrypted_password = encrypt_transit_secret(
+        "target-old-pwd", scope=f"transit:{api['target'].name}:password")
+    api["target"].is_enabled = True
+    api["db"].commit()
+
+    response = client.post(f"/api/admin/transit/backups/{backup_id}/restore-v1",
+                           json={"target_vps_id": api["target"].id, "confirm_overwrite": True},
+                           headers=headers)
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["credentials_synced"] is True
+
+    api["db"].refresh(api["target"])
+    # 必须是"用源的 scope 解开、用目标的 scope 重新加密"：
+    # 直接复制密文的话，目标面板按自己的 scope 解不开（AAD 里带面板名）
+    from app.services.transit_credentials import decrypt_transit_secret
+
+    assert decrypt_transit_secret(
+        api["target"].encrypted_password, scope=f"transit:{api['target'].name}:password"
+    ) == "source-pwd"
+    assert api["target"].username == "source-admin"
+
+
+def test_v1_restore_warns_when_credentials_cannot_be_synced(api, monkeypatch):
+    """源面板没有凭据记录时不能瞎猜，要明确告诉用户去手工改。"""
+    panel = FakePanel()
+    monkeypatch.setattr(transit_service, "XuiClient", lambda *a, **k: panel)
+
+    client = api["client"]
+    headers = login(client)
+    created = client.post(f"/api/admin/transit/vps/{api['source'].id}/backups/v1", headers=headers)
+    backup_id = created.json()["id"]
+
+    # 源面板没有任何凭据
+    api["source"].encrypted_password = None
+    api["source"].encrypted_api_token = None
+    api["target"].is_enabled = True
+    api["db"].commit()
+
+    response = client.post(f"/api/admin/transit/backups/{backup_id}/restore-v1",
+                           json={"target_vps_id": api["target"].id, "confirm_overwrite": True},
+                           headers=headers)
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["credentials_synced"] is False
+    assert "中转面板" in body["warning"]
+    assert "登录失败" in body["warning"]
+
+
+def test_client_sends_ajax_header(monkeypatch):
+    """必须带 X-Requested-With: XMLHttpRequest。
+
+    3x-ui 的 checkLogin 靠这个头判断"ajax 还是浏览器导航"：不带的话会话失效时
+    返回 307 跳登录页（再叠加 follow_redirects 就成了 200 + HTML），
+    而不是干净的 401 —— 这是之前到处要判断"内容是不是 HTML"的根因。
+    """
+    from app.services.xui_client import XuiClient
+
+    client = XuiClient("https://panel.example.com/x", username="u", password="p")
+    assert client.client.headers.get("X-Requested-With") == "XMLHttpRequest"

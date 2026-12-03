@@ -271,7 +271,8 @@ async function runRestoreV1() {
       confirm_overwrite: true,
     })
     v1Open.value = false
-    flash(`V1 已整库覆盖到 ${data.target_vps_name}，回滚点：${data.rollback_snapshot || '—'}`)
+    const cred = data.credentials_synced ? '凭据已同步' : '凭据需手工更新'
+    flash(`V1 已整库覆盖到 ${data.target_vps_name}（${cred}），回滚点：${data.rollback_snapshot || '—'}`)
     // 覆盖后目标面板的账号已变，必须让人看到这条提示，不能只靠 flash 一闪
     window.alert(data.warning)
     await load()

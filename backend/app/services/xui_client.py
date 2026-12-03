@@ -140,7 +140,16 @@ class XuiClient:
         self.api_token = api_token or None
         self.username = username or None
         self.password = password or None
-        headers = {"Accept": "application/json"}
+        # X-Requested-With 是 3x-ui 判断"这是 ajax 请求还是浏览器导航"的唯一依据
+        # （见 web/controller/util.go 的 isAjax）。不带这个头时，面板在登录态失效
+        # 的请求上会 **307 重定向到登录页 HTML** 而不是返回 401 JSON，
+        # 再叠加 follow_redirects=True，最终拿到的是「200 + 登录页」——
+        # 这正是之前到处要判断"内容是不是 HTML"的根因。
+        # 带上它，未登录会得到干净的 401，能直接触发重新登录。
+        headers = {
+            "Accept": "application/json",
+            "X-Requested-With": "XMLHttpRequest",
+        }
         if self.api_token:
             headers["Authorization"] = f"Bearer {self.api_token}"
         self.client = httpx.Client(

@@ -236,9 +236,14 @@ def restore_backup_v1(db: Session, backup: TransitBackup, target: TransitVps, *,
     rollback_note = None
     try:
         rollback = create_backup_v1(db, target, actor=actor, note=f"V1 恢复前置快照（恢复 #{backup.id}）")
+        # **必须立刻提交**。不提交的话，下面导入失败时路由层会 db.rollback()，
+        # 连这条回滚点记录一起撤掉——文件还躺在磁盘上，但台账里查不到，
+        # 界面上既看不到也没法用它恢复。而"导入失败"恰恰是最需要回滚点的时刻。
+        db.commit()
         rollback_note = rollback.filename
     except (BackupError, XuiError) as exc:
         # 拿不到回滚点就不做覆盖操作：宁可失败也不做不可逆的事
+        db.rollback()
         raise BackupError(
             f"无法为目标面板创建回滚点，已中止恢复：{exc}",
             code="ROLLBACK_SNAPSHOT_FAILED", status=502,
@@ -260,16 +265,54 @@ def restore_backup_v1(db: Session, backup: TransitBackup, target: TransitVps, *,
     backup.restored_at = utcnow()
     backup.restored_to_vps_id = target.id
     backup.error_message = None
+
+    # 凭据同步：整库覆盖后，目标面板的登录密码就是**源面板**那一套了，
+    # 但 transit_vps 里存的还是旧密码。放任不管的话，这台面板之后所有自动操作
+    # （建入站、交付、再备份）都会登录失败，而且报错是"账号密码错误"，
+    # 很容易被当成面板坏了。
+    #
+    # 能自动修的前提：源面板的凭据也在平台里（同一次录入）。两个都存了就直接复制过去；
+    # 存不了的情况下不能瞎猜，只能把这件事说清楚让人手工改。
+    credentials_synced = False
+    try:
+        source = db.get(TransitVps, backup.vps_id) if backup.vps_id else None
+        if source is not None:
+            # 不能直接赋值密文：AES-GCM 的 AAD 里带了 ``transit:{面板名}:xxx``，
+            # 源面板的密文用目标面板的 scope 解不开（这是有意设计，防止贴错机器）。
+            # 所以必须"用源的 scope 解开 → 用目标的 scope 重新加密"。
+            from app.services.transit_credentials import encrypt_transit_secret
+
+            src_password, src_token = panel_credentials(db, source)
+            if src_password:
+                target.encrypted_password = encrypt_transit_secret(
+                    src_password, scope=f"transit:{target.name}:password")
+                credentials_synced = True
+            if src_token:
+                target.encrypted_api_token = encrypt_transit_secret(
+                    src_token, scope=f"transit:{target.name}:token")
+                credentials_synced = True
+            if credentials_synced and source.username:
+                target.username = source.username
+    except Exception:  # noqa: BLE001 — 同步失败不该让已完成的恢复变成报错
+        logger.warning("V1 恢复后同步凭据失败 backup=%s target=%s", backup.id, target.id)
+
     write_log(db, "info", "transit", "backup_v1_restored",
-              f"V1 快照 #{backup.id} 已整库覆盖到 {target.name}（回滚点 {rollback_note}）",
+              f"V1 快照 #{backup.id} 已整库覆盖到 {target.name}（回滚点 {rollback_note}，"
+              f"凭据{'已同步' if credentials_synced else '需人工更新'}）",
               actor=actor, vps_id=target.id)
     db.flush()
+    if credentials_synced:
+        warning = ("目标面板的账号、设置与证书已被备份包覆盖，平台里的登录凭据已同步为源面板的。"
+                   "如需回去请用回滚点快照。")
+    else:
+        warning = ("目标面板的登录账号、设置与证书已被备份包覆盖，但平台里没有源面板的凭据记录，"
+                   "无法自动同步。请立即到「中转面板 → 编辑」把密码改成该备份对应的那个，"
+                   "否则这台面板后续的自动操作都会登录失败。")
     return {
         "backup_id": backup.id, "target_vps_id": target.id, "target_vps_name": target.name,
         "rollback_snapshot": rollback_note, "format": "v1",
-        # 界面必须显式提示：目标面板的账号现在是源面板的
-        "warning": "目标面板的登录账号、设置与证书已被备份包覆盖；"
-                   "如需回去请用回滚点快照。刷新页面前请确认你知道新的登录凭据。",
+        "credentials_synced": credentials_synced,
+        "warning": warning,
     }
 
 
@@ -335,8 +378,11 @@ def restore(db: Session, backup: TransitBackup, target: TransitVps, *, dry_run: 
     if not dry_run and take_rollback:
         try:
             snapshot = create_backup(db, target, actor=actor, note=f"V2 恢复前置快照（恢复 #{backup.id}）")
+            # 同 V1：立即提交，否则导入/合并失败时 rollback 会把这条回滚点记录一起撤掉
+            db.commit()
             rollback_note = snapshot.filename
         except (BackupError, XuiError) as exc:
+            db.rollback()
             raise BackupError(
                 f"无法为目标面板创建回滚点，已中止恢复：{exc}",
                 code="ROLLBACK_SNAPSHOT_FAILED", status=502,
