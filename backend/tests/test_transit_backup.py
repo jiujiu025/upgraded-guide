@@ -526,3 +526,185 @@ def test_v2_restore_also_takes_rollback_snapshot(api, monkeypatch):
                        json={"target_vps_id": api["target"].id, "dry_run": False}, headers=headers)
     assert real.status_code == 200, real.text
     assert real.json()["rollback_snapshot"]
+
+
+# ---------------------------------------------------------------- 2.4.6 兼容
+def test_export_rejects_html_page_as_database(monkeypatch):
+    """2.4.6 上请求不存在的路由会返回 200 + HTML（不是 404）。
+
+    如果只看状态码就存下来，备份包里装的是一个登录页 HTML，
+    直到恢复那天才发现是坏包。这里直接钉住"必须校验内容"。
+    """
+    from app.services.xui_client import XuiError, XuiClient
+
+    client = XuiClient("https://panel.example.com/x", username="u", password="p")
+    html = b"<!DOCTYPE html><html><head><title>3x-ui</title></head><body>" + b"x" * 600 + b"</body></html>"
+
+    class FakeResp:
+        status_code = 200
+        content = html
+
+    monkeypatch.setattr(client, "login", lambda: None)
+    monkeypatch.setattr(client.client, "request", lambda *a, **k: FakeResp())
+
+    with pytest.raises(XuiError) as info:
+        client.export_database()
+    assert "返回网页" in str(info.value)
+
+
+def test_export_rejects_bytes_that_are_not_sqlite(monkeypatch):
+    """非空二进制不等于数据库：必须以 SQLite format 3 开头（或 PGDMP）。"""
+    from app.services.xui_client import XuiError, XuiClient
+
+    client = XuiClient("https://panel.example.com/x", username="u", password="p")
+
+    class FakeResp:
+        status_code = 200
+        content = b"\x00\x01\x02garbage" + b"y" * 600
+
+    monkeypatch.setattr(client, "login", lambda: None)
+    monkeypatch.setattr(client.client, "request", lambda *a, **k: FakeResp())
+
+    with pytest.raises(XuiError) as info:
+        client.export_database()
+    assert "SQLite" in str(info.value)
+
+
+def test_import_requires_explicit_success_true(monkeypatch):
+    """导入必须看到 success=true 才算成功。
+
+    2.4.6 上不存在的路由返回 200 + HTML，原来解析失败后当成成功 →
+    "界面提示已恢复、数据库根本没动"。静默失败比报错危险得多。
+    """
+    from app.services.xui_client import XuiError, XuiClient
+
+    client = XuiClient("https://panel.example.com/x", username="u", password="p")
+
+    class FakeResp:
+        status_code = 200
+        content = b"<!DOCTYPE html><html></html>"
+
+        def json(self):
+            raise ValueError("not json")
+
+    monkeypatch.setattr(client, "login", lambda: None)
+    monkeypatch.setattr(client.client, "request", lambda *a, **k: FakeResp())
+
+    with pytest.raises(XuiError) as info:
+        client.import_database(b"SQLite format 3\x00" + b"x" * 600, "x-ui.db")
+    assert "返回网页" in str(info.value)
+
+
+def test_export_tries_24x_path_first(monkeypatch):
+    """2.4.6 只有 /server/getDb，应该第一个就命中，不去打 3.x 的路径。"""
+    from app.services.xui_client import XuiClient
+
+    client = XuiClient("https://panel.example.com/x", username="u", password="p")
+    seen = []
+
+    class FakeResp:
+        status_code = 200
+        content = b"SQLite format 3\x00" + b"x" * 1200
+
+    def fake_request(method, url, **kwargs):
+        seen.append(url)
+        return FakeResp()
+
+    monkeypatch.setattr(client, "login", lambda: None)
+    monkeypatch.setattr(client.client, "request", fake_request)
+
+    content, suffix = client.export_database()
+    assert suffix == ".db"
+    assert len(seen) == 1
+    assert seen[0].endswith("/server/getDb")
+
+
+# ---------------------------------------------------------------- 2.4.6 兼容
+def test_export_rejects_html_page_as_database(monkeypatch):
+    """2.4.6 上请求不存在的路由会返回 200 + HTML（不是 404）。
+
+    如果只看状态码就存下来，备份包里装的是一个登录页 HTML，
+    直到恢复那天才发现是坏包。这里直接钉住"必须校验内容"。
+    """
+    from app.services.xui_client import XuiError, XuiClient
+
+    client = XuiClient("https://panel.example.com/x", username="u", password="p")
+    html = b"<!DOCTYPE html><html><head><title>3x-ui</title></head><body>" + b"x" * 600 + b"</body></html>"
+
+    class FakeResp:
+        status_code = 200
+        content = html
+
+    monkeypatch.setattr(client, "login", lambda: None)
+    monkeypatch.setattr(client.client, "request", lambda *a, **k: FakeResp())
+
+    with pytest.raises(XuiError) as info:
+        client.export_database()
+    assert "返回网页" in str(info.value)
+
+
+def test_export_rejects_bytes_that_are_not_sqlite(monkeypatch):
+    """非空二进制不等于数据库：必须以 SQLite format 3 开头（或 PGDMP）。"""
+    from app.services.xui_client import XuiError, XuiClient
+
+    client = XuiClient("https://panel.example.com/x", username="u", password="p")
+
+    class FakeResp:
+        status_code = 200
+        content = b"\x00\x01\x02garbage" + b"y" * 600
+
+    monkeypatch.setattr(client, "login", lambda: None)
+    monkeypatch.setattr(client.client, "request", lambda *a, **k: FakeResp())
+
+    with pytest.raises(XuiError) as info:
+        client.export_database()
+    assert "SQLite" in str(info.value)
+
+
+def test_import_requires_explicit_success_true(monkeypatch):
+    """导入必须看到 success=true 才算成功。
+
+    2.4.6 上不存在的路由返回 200 + HTML，原来解析失败后当成成功 →
+    "界面提示已恢复、数据库根本没动"。静默失败比报错危险得多。
+    """
+    from app.services.xui_client import XuiError, XuiClient
+
+    client = XuiClient("https://panel.example.com/x", username="u", password="p")
+
+    class FakeResp:
+        status_code = 200
+        content = b"<!DOCTYPE html><html></html>"
+
+        def json(self):
+            raise ValueError("not json")
+
+    monkeypatch.setattr(client, "login", lambda: None)
+    monkeypatch.setattr(client.client, "request", lambda *a, **k: FakeResp())
+
+    with pytest.raises(XuiError) as info:
+        client.import_database(b"SQLite format 3\x00" + b"x" * 600, "x-ui.db")
+    assert "返回网页" in str(info.value)
+
+
+def test_export_tries_24x_path_first(monkeypatch):
+    """2.4.6 只有 /server/getDb，应该第一个就命中，不去打 3.x 的路径。"""
+    from app.services.xui_client import XuiClient
+
+    client = XuiClient("https://panel.example.com/x", username="u", password="p")
+    seen = []
+
+    class FakeResp:
+        status_code = 200
+        content = b"SQLite format 3\x00" + b"x" * 1200
+
+    def fake_request(method, url, **kwargs):
+        seen.append(url)
+        return FakeResp()
+
+    monkeypatch.setattr(client, "login", lambda: None)
+    monkeypatch.setattr(client.client, "request", fake_request)
+
+    content, suffix = client.export_database()
+    assert suffix == ".db"
+    assert len(seen) == 1
+    assert seen[0].endswith("/server/getDb")

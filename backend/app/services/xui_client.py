@@ -28,10 +28,16 @@ INBOUND_DEL_PATH = "/panel/api/inbounds/del/{inbound_id}"
 # 读 Xray 模板的候选路径：先 api 组，再登录组。
 # 2026-11-26 实测 2.4.6：GET 都返回 HTML 页面，真正的读取是 **POST /panel/xray/**，
 # 返回 {"success":true,"obj":"{\"xraySetting\":{...},\"inboundTags\":[...]}"}。
-# 数据库导出/导入路径。3.x 与 2.x 的命名不同，两套都试；
-# 顺序按新到旧，新版面板先命中就不用再打老路径（老面板会 404，代价很小）。
-DB_EXPORT_PATHS = ("/panel/api/server/getDb", "/server/getDb")
-DB_IMPORT_PATHS = ("/panel/api/server/importDB", "/server/importDB")
+# 数据库导出/导入路径。
+#
+# 2026-12-03 确认：现有面板全部是 **2.4.6**，它只有 ``/server/getDb`` 这一套。
+# ``/panel/api/server/*`` 是 3.x 才有的命名，2.4.6 上请求它会落到面板前端路由，
+# 返回 **200 + HTML**（不是 404），所以不能靠状态码判断成功——下面 export_database
+# 里必须校验内容，否则会把一个 HTML 页面当备份存下来。
+#
+# 顺序老到新：2.4.6 一次命中；将来升级到 3.x 时前者 404，自然落到后者。
+DB_EXPORT_PATHS = ("/server/getDb", "/panel/api/server/getDb")
+DB_IMPORT_PATHS = ("/server/importDB", "/panel/api/server/importDB")
 
 XRAY_GET_PATHS = (
     "/panel/api/xray/",
@@ -303,16 +309,28 @@ class XuiClient:
                 content = resp.content or b""
                 # 面板读不到数据库时会返回一段 JSON 错误或 HTML 页面，
                 # 直接当备份存下来最危险——恢复时才发现是个坏包。
+                # 2.4.6 上更常见：请求了不存在的路由，前端返回 200 + 登录页 HTML。
                 if len(content) < 512:
                     errors.append(f"{path}({method})=内容过短({len(content)}B)")
                     continue
-                if content[:20].lstrip().startswith((b"<", b"{")):
-                    errors.append(f"{path}({method})=返回的不是数据库文件")
+                head = content[:20].lstrip()
+                if head.startswith(b"<"):
+                    errors.append(f"{path}({method})=返回网页而非数据库（该面板不支持此路径）")
+                    continue
+                if head.startswith(b"{"):
+                    errors.append(f"{path}({method})=返回 JSON 错误：{content[:120].decode('utf-8', 'ignore')}")
                     continue
                 suffix = ".dump" if content[:5] == b"PGDMP" else ".db"
+                # SQLite 快照必须以 "SQLite format 3" 开头。不在这里卡死的话，
+                # 任何非空二进制都会被当成有效备份，等到恢复时才炸。
+                if suffix == ".db" and not content.startswith(b"SQLite format 3"):
+                    errors.append(f"{path}({method})=不是有效的 SQLite 文件")
+                    continue
                 return content, suffix
         raise XuiError(
-            "导出面板数据库失败（" + "，".join(errors) + "）",
+            "导出面板数据库失败（" + "，".join(errors) + "）。"
+            "提示：2.4.x 用 /server/getDb，3.x 用 /panel/api/server/getDb；"
+            "若两条都失败，通常是面板地址或登录态有问题，可先点「诊断」看连通性。",
             code="XUI_DB_EXPORT",
         )
 
@@ -331,9 +349,13 @@ class XuiClient:
         errors: list[str] = []
         for path in DB_IMPORT_PATHS:
             try:
+                # 导入比普通接口慢得多：面板收到整个数据库后会落盘并重启自身。
+                # 用默认 20s 超时会把"正在重启"误判成失败，而实际上已经导入成功了，
+                # 操作人就会重复点一次——第二次可能覆盖掉刚恢复好的库。
                 resp = self.client.request(
                     "POST", f"{self.base}{path}",
                     files={"db": (filename, content, "application/octet-stream")},
+                    timeout=120.0,
                 )
             except httpx.HTTPError as exc:
                 errors.append(f"{path}={type(exc).__name__}")
@@ -345,17 +367,25 @@ class XuiClient:
             if resp.status_code >= 400:
                 errors.append(f"{path}={resp.status_code}")
                 continue
-            # 面板成功时返回 {"success":true}；返回 200 但 success=false 说明校验没过
+            # 面板成功时返回 {"success":true}；返回 200 但 success=false 说明校验没过。
+            # **必须要求显式的 success 字段**：2.4.6 上没有这个路由时，前端会返回
+            # 200 + 登录页 HTML，解析成 JSON 失败后如果当成成功，就会出现
+            # "界面提示已恢复、实际数据库根本没动"——这类静默失败比报错危险得多。
             try:
                 body = resp.json()
             except ValueError:
-                body = None
-            if isinstance(body, dict) and body.get("success") is False:
-                errors.append(f"{path}={body.get('msg') or '面板报告失败'}")
+                errors.append(f"{path}=返回网页而非接口响应（该面板不支持此路径）")
+                continue
+            if not isinstance(body, dict):
+                errors.append(f"{path}=响应不是 JSON 对象")
+                continue
+            if body.get("success") is not True:
+                errors.append(f"{path}={body.get('msg') or '面板未返回 success=true'}")
                 continue
             return
         raise XuiError(
-            "导入面板数据库失败（" + "，".join(errors) + "）",
+            "导入面板数据库失败（" + "，".join(errors) + "）。"
+            "提示：2.4.x 用 /server/importDB，3.x 用 /panel/api/server/importDB。",
             code="XUI_DB_IMPORT",
         )
 
