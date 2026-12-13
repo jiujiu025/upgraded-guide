@@ -10,13 +10,15 @@ const api = vi.hoisted(() => ({
   getCustomerRenewals: vi.fn(), getManagedLine: vi.fn(), getNotifications: vi.fn(),
   getSalesCustomers: vi.fn(), getSalesDashboard: vi.fn(), getSalesExpiringLines: vi.fn(),
   getSalesInviteCodes: vi.fn().mockResolvedValue({ data: [] }),
+  getSalesHealthImpacts: vi.fn().mockResolvedValue({ data: [] }),
+  getSalesOrder: vi.fn(), getSalesLines: vi.fn(), getSalesRenewals: vi.fn(), confirmReplacement: vi.fn(),
+  payWalletOrderWithBalance: vi.fn(),
   getSalesOrders: vi.fn(), getSalesOutreach: vi.fn(), getSecurityQuestions: vi.fn(),
   markAllNotificationsRead: vi.fn(), markNotificationRead: vi.fn(), recordRenewalTouch: vi.fn(),
   renewCustomerLine: vi.fn(), updateSecurityQuestions: vi.fn(), updateCustomerLineNote: vi.fn(),
   logout: vi.fn(),
 }))
 const sessionModule = vi.hoisted(() => ({ session: { user: { username: 'sales_a', role: 'sales', display_name: '销售甲' } } }))
-const healthMock = vi.hoisted(() => ({ loadHealthFixture: vi.fn() }))
 const routerMock = vi.hoisted(() => ({
   replace: vi.fn(), push: vi.fn(),
   currentRoute: { value: { meta: { workspace: 'sales', page: 'sales' }, params: {}, path: '/sales', fullPath: '/sales' } },
@@ -24,10 +26,10 @@ const routerMock = vi.hoisted(() => ({
 
 vi.mock('../src/api', () => api)
 vi.mock('../src/api/session', () => sessionModule)
-vi.mock('../src/mocks/health', () => healthMock)
 vi.mock('vue-router', () => ({ useRoute: () => routerMock.currentRoute.value, useRouter: () => routerMock }))
 
 import WorkspaceView from '../src/views/WorkspaceView.vue'
+import HealthView from '../src/views/HealthView.vue'
 
 const dashboard = {
   customers: 2, active_lines: 3, expiring_in_7_days: 2, pending_confirm_orders: 0,
@@ -67,7 +69,10 @@ const outreach = {
 const ok = (data) => Promise.resolve({ data })
 
 beforeEach(() => {
+  routerMock.currentRoute.value = { meta: { workspace: 'sales', page: 'sales' }, params: {}, query: {}, path: '/sales', fullPath: '/sales' }
+  sessionModule.session.user.role = 'sales'
   Object.values(api).forEach((fn) => fn.mockReset())
+  api.getSalesHealthImpacts.mockResolvedValue({ data: [] })
   api.getSalesDashboard.mockImplementation(() => ok(dashboard))
   api.getSalesCustomers.mockImplementation(() => ok([{ id: 1, name: '客户甲', email: 'a@example.com', phone: null, status: '正常' }]))
   api.getSalesOrders.mockImplementation(() => ok({ items: [], total: 0, page: 1, page_size: 20, status_counts: {} }))
@@ -75,7 +80,9 @@ beforeEach(() => {
   api.getSalesInviteCodes.mockImplementation(() => ok([]))
   api.getSalesOutreach.mockImplementation(() => ok(outreach))
   api.recordRenewalTouch.mockImplementation(() => ok({ id: 9 }))
-  healthMock.loadHealthFixture.mockImplementation(() => Promise.resolve({ incidents: [] }))
+  api.getNotifications.mockImplementation(() => ok([]))
+  api.getSalesLines.mockImplementation(() => ok({ items: [], total: 0 }))
+  api.getSalesRenewals.mockImplementation(() => ok([]))
 })
 
 async function mountSales() {
@@ -85,6 +92,58 @@ async function mountSales() {
 }
 
 describe('销售工作台 · 到期触达', () => {
+  it('销售只读名下订单，待支付时不展示支付或代客户确认换号的操作', async () => {
+    routerMock.currentRoute.value = { meta: { workspace: 'sales', page: 'order' }, params: { id: '15' },
+      path: '/sales/orders/15', fullPath: '/sales/orders/15', query: {} }
+    api.getSalesOrder.mockImplementation(() => ok({ id: 15, status: 'pending_payment', payment_status: 'unpaid', order_type: 'renewal' }))
+    const w = await mountSales()
+    expect(api.getSalesOrder).toHaveBeenCalledWith('15')
+    expect(api.getCustomerOrder).not.toHaveBeenCalled()
+    expect(w.get('[data-status=pending_payment]').exists()).toBe(true)
+    expect(w.find('.detail-pay button').exists()).toBe(false)
+    expect(w.findAll('.detail-actions button')).toHaveLength(1)
+    w.unmount()
+    api.getSalesOrder.mockImplementation(() => ok({ id: 15, status: 'replacement_required', payment_status: 'unpaid', order_type: 'renewal' }))
+    const expired = await mountSales()
+    expect(expired.get('[data-status=replacement_required]').exists()).toBe(true)
+    expect(expired.find('.detail-pay button').exists()).toBe(false)
+    expect(api.confirmReplacement).not.toHaveBeenCalled()
+  })
+
+  it('需换号时客户先确认，重新读到可支付状态才显示支付入口', async () => {
+    sessionModule.session.user.role = 'customer'
+    routerMock.currentRoute.value = { meta: { workspace: 'client', page: 'order' }, params: { id: '15' },
+      path: '/client/orders/15', fullPath: '/client/orders/15', query: {} }
+    api.getCustomerOrders.mockImplementation(() => ok({ items: [], total: 0 }))
+    api.getCustomerMe.mockImplementation(() => ok({ balance: 100 }))
+    api.getCustomerLines.mockImplementation(() => ok([]))
+    api.getCustomerRenewals.mockImplementation(() => ok([]))
+    const order = { id: 15, payment_status: 'unpaid', order_type: 'renewal', total_amount: 100 }
+    api.getCustomerOrder.mockResolvedValueOnce({ data: { ...order, status: 'replacement_required' } })
+      .mockResolvedValueOnce({ data: { ...order, status: 'pending_payment' } })
+    const w = await mountSales()
+    expect(w.find('.detail-pay-actions').exists()).toBe(false)
+    await w.get('.detail-pay button').trigger('click')
+    await flushPromises()
+    expect(api.confirmReplacement).toHaveBeenCalledWith(15)
+    expect(api.getCustomerOrder).toHaveBeenCalledTimes(2)
+    expect(w.get('.detail-pay-actions button').exists()).toBe(true)
+    expect(api.payWalletOrderWithBalance).not.toHaveBeenCalled()
+  })
+
+  it('健康页展示名下事件，刷新后移除已解决的事件', async () => {
+    api.getSalesHealthImpacts.mockResolvedValueOnce({ data: [{ incident_id: 123, line_name: '模拟线路 A',
+      status: 'offline', started_at: '2026-12-01T12:00:00', reason: '模拟故障' }] })
+    const w = mount(HealthView)
+    await flushPromises()
+    expect(w.findAll('.impact-row')).toHaveLength(1)
+    expect(w.get('.impact-row strong').text()).toBe('模拟线路 A')
+    await w.get('header .outline-action').trigger('click')
+    await flushPromises()
+    expect(api.getSalesHealthImpacts).toHaveBeenCalledTimes(2)
+    expect(w.findAll('.impact-row')).toHaveLength(0)
+  })
+
   it('按紧急度展示线路，续费价与上次触达都在行内', async () => {
     const wrapper = await mountSales()
     const rows = wrapper.findAll('.outreach-row')

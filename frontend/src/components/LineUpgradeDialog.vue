@@ -164,7 +164,7 @@ function formatDate(value) {
           <p v-else class="lup-sales-note">销售代客户升级只能选「联系经理确认」，不能动用客户余额。</p>
 
           <p class="lup-hint">差价 =（目标单价 − 当前单价）× 原周期倍数，按整周期折算，不按剩余天数；升级后到期日与当前线路完全一致。原住宅 IP 保留，视频/直播只加一层中转。</p>
-          <p v-if="!isSales && paymentMethod !== 'contact_manager'" class="lup-hint lup-hint-pay">提交后生成待支付升级单，到账户余额付清差价后线路立即切换；未付款不会改动现有线路。</p>
+          <p v-if="!isSales && paymentMethod !== 'contact_manager'" class="lup-hint lup-hint-pay">付清差价并配置完成后切换线路，原到期日不变。</p>
         </template>
       </div>
 

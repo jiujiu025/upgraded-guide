@@ -229,6 +229,10 @@ class Order(TimestampMixin, Base):
     delivered_line_id: Mapped[int | None] = mapped_column(Integer, nullable=True, unique=True, index=True)
     delivered_quantity: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     renewal_completed_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    replacement_confirmed_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    renewal_asset_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    renewal_attempted_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    refunded_quantity: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
     # 谁开的单：客户自助 / 销售代客 / 管理员代开。代客下单设计见
     # docs/销售代客下单设计.md；列表页靠这两个字段区分来源和统计代客单量。
     created_via: Mapped[str] = mapped_column(String(20), default="self_service", server_default="self_service", nullable=False)
@@ -589,9 +593,7 @@ class WalletTransaction(TimestampMixin, Base):
     remark: Mapped[str | None] = mapped_column(String(500), nullable=True)
 
 
-class PaymentRefund(TimestampMixin, Base):
-    __tablename__ = "payment_refunds"
-    __table_args__ = (UniqueConstraint("payment_order_id"),)
+class RefundFields(TimestampMixin):
     payment_order_id: Mapped[int] = mapped_column(ForeignKey("payment_orders.id"), index=True)
     amount_cents: Mapped[int] = mapped_column(BigInteger, nullable=False)
     channel: Mapped[str] = mapped_column(String(30), nullable=False)
@@ -599,6 +601,17 @@ class PaymentRefund(TimestampMixin, Base):
     reason: Mapped[str] = mapped_column(String(500), nullable=False)
     actor_user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), index=True)
     status: Mapped[str] = mapped_column(String(30), default="completed", nullable=False)
+
+
+class PaymentRefund(RefundFields, Base):
+    __tablename__ = "payment_refunds"
+    __table_args__ = (UniqueConstraint("payment_order_id"),)
+
+
+class UndeliveredRefund(RefundFields, Base):
+    # 未交付退款与最终退款各最多一次，旧库唯一约束及历史凭证原样保留。
+    __tablename__ = "undelivered_refunds"
+    __table_args__ = (UniqueConstraint("payment_order_id"),)
 
 
 class SalesCommissionEntry(TimestampMixin, Base):
@@ -966,8 +979,8 @@ class IpAsset(TimestampMixin, Base):
     三条不变式：
 
     - 一个 IP（+端口）在池里只有一条记录，靠唯一约束兜底，重复入库直接跳过；
-    - ``status`` 只有四个值：idle（空闲）/ reserved（已占位待交付）/ in_use（已分配给客户）/
-      disabled（人工停用）；转发到面板本身不改 status，改的是 ``IpForward``；
+    - ``status`` 区分 idle（空闲）、reserved（占位）、in_use（已分配）、disabled（停用）、
+      refund_hold（退款待处置）、release_check（到期待核查）；转发到面板改的是 ``IpForward``；
     - 客户线路是 ``CustomerLine``，这里只做**引用**（``line_id``），不重复存线路字段。
     """
 
@@ -988,6 +1001,8 @@ class IpAsset(TimestampMixin, Base):
     # 上游单号 / 手动录入时的备注来源，出问题凭它去对账
     source_ref: Mapped[str | None] = mapped_column(String(80), nullable=True, index=True)
     procurement_id: Mapped[int | None] = mapped_column(ForeignKey("procurements.id"), nullable=True, index=True)
+    supplier_account_id: Mapped[str | None] = mapped_column(String(80), nullable=True)
+    last_line_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
 
     region_id: Mapped[int | None] = mapped_column(ForeignKey("regions.id"), nullable=True, index=True)
     country_code: Mapped[str | None] = mapped_column(String(10), nullable=True, index=True)

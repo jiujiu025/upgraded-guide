@@ -578,6 +578,8 @@ class OrderOut(BaseModel):
     renewal_line_id: int | None
     delivered_line_id: int | None
     delivered_quantity: int
+    refunded_quantity: int = 0
+    replacement_confirmed_at: datetime | None = None
     # 订单来源：self_service / sales_assisted / admin。列表页用它显示「代客」标记。
     created_via: str = "self_service"
     created_by_user_id: int | None = None

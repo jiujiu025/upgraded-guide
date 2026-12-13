@@ -22,6 +22,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.models import IpAsset, IpForward, TransitVps
+from app.models.base import utcnow
 from app.services import transit_service
 from app.services.ip_pool_service import decrypt_credentials
 from app.services.log_service import write_log
@@ -55,6 +56,13 @@ def _supersede(db: Session, asset_id: int) -> None:
 def forward_asset(db: Session, *, asset: IpAsset, vps: TransitVps, actor=None) -> IpForward:
     """把一条 IP 转发到指定面板。失败抛 ``TransitProvisionError``，记录留在 failed。"""
     started = perf_counter()
+    # 批量和历史失败重试都走这里。等到锁后重读状态，避免按退款前的缓存再开入口。
+    asset = db.scalar(select(IpAsset).where(IpAsset.id == asset.id)
+                      .with_for_update().execution_options(populate_existing=True))
+    if asset is None:
+        raise ValueError("IP 不存在")
+    if asset.status in {"disabled", "refund_hold", "release_check"} or (asset.expires_at and asset.expires_at <= utcnow()):
+        raise ValueError("该 IP 已停用、已过期或正在等待核查，不能转发")
     credentials = decrypt_credentials(asset)
     username = credentials.get("username") or None
     password = credentials.get("password") or None
@@ -184,9 +192,6 @@ def batch_forward(db: Session, *, asset_ids: list[int], vps_id: int, actor=None)
         asset = db.get(IpAsset, asset_id)
         if asset is None:
             results.append({"asset_id": asset_id, "ok": False, "error": "IP 不存在"})
-            continue
-        if asset.status == "disabled":
-            results.append({"asset_id": asset_id, "ip": asset.ip, "ok": False, "error": "该 IP 已停用"})
             continue
         try:
             record = forward_asset(db, asset=asset, vps=vps, actor=actor)

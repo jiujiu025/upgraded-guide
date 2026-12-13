@@ -92,6 +92,46 @@ def api():
     rate_limiter.clear()
 
 
+def test_sale_counts_use_listed_quotable_stock_not_display_cache(api):
+    """启用不等于在售；公开金额为空也不能把真正能下单的商品漏掉。"""
+    db = api["db"]
+    initial = api["client"].get("/api/public/catalog").json()
+    assert (initial["product_count"], initial["region_count"]) == (6, 2)
+    regions = {region.country_code: region for region in db.query(Region)}
+    # 德国有缓存价和库存但只有 90 天价，法国有真实月价但未上架。
+    db.query(Product).filter_by(region_id=regions["DE"].id).update({"is_in_stock": True})
+    add_product(db, regions["FR"], "static_residential", "住宅", 55)
+    add_product(db, regions["US"], "static_residential", "异常周期", 10, billing_days=15)
+    for country, days in [("DE", 90), ("FR", 30)]:
+        db.add(RetailPriceRule(resource_category="static_residential", country_code=country,
+                               billing_days=days, unit_price=Decimal(55), source_version="test"))
+    db.query(Product).filter_by(resource_category="live_stream_mobile").update({"is_in_stock": False})
+    db.query(Product).filter_by(resource_category="social_media", region_id=regions["US"].id).update({"is_active": False})
+    regions["JP"].is_active = False
+    db.commit()
+    for path, headers in [("/api/public/catalog", {}), ("/api/catalog", api["headers"])]:
+        body = api["client"].get(path, headers=headers).json()
+        assert (body["product_count"], body["region_count"]) == (2, 1)
+        lines = {line["code"]: line for line in body["lines"]}
+        assert lines["social"]["sellable_periods"] == []
+        assert lines["residential"]["sellable_periods"] == [30, 90, 180, 360]
+        assert lines["live"]["sellable_min_price"] == (1100 if headers else None)
+        if not headers:
+            assert all(line["sellable_min_price"] is None for line in body["lines"])
+        sellable = [(line["code"], region["country_code"], offer["spec"]) for line in body["lines"]
+                    for region in line["regions"] for offer in region["offers"] if offer["purchasable"]]
+        assert sellable == [("residential", "US", None), ("live", "US", "电脑")]
+
+
+def test_no_listings_means_zero_sales_counts_even_with_enabled_products(api):
+    db = api["db"]
+    db.query(CatalogListing).delete()
+    db.commit()
+    body = api["client"].get("/api/public/catalog").json()
+    assert body["product_count"] == body["region_count"] == 0
+    assert all(not line["regions"] for line in body["lines"])
+
+
 def test_public_catalog_has_three_lines_and_no_prices(api):
     response = api["client"].get("/api/public/catalog")
     assert response.status_code == 200, response.text

@@ -10,10 +10,7 @@ from app.services.pricing_service import PricingError, quote as _quote
 
 PAYMENT_METHODS = {"balance", "online", "contact_manager"}
 TERMINAL_ORDER_STATUSES = {"completed", "cancelled", "refunded"}
-# `refunding` 与 `partially_refunded` 是**保留状态**：目前退款只有"整单一次性登记"
-# （finance_routes.record_completed_refund 直接落 refunded），没有任何代码写入这两个值。
-# 它们只出现在各处的过滤集合里做防御，将来做部分退款时可以直接启用，不需要改过滤逻辑。
-# 文档（docs/功能缺陷与Bug清单.md P3-2）记录的就是这个事实，不要误以为是漏写。
+CREDIT_APPROVED = "credit_approved"
 # 尚未结清的支付单：`pending` 是通道处理中，`manual_review` 是钱可能已到但账没落。
 # 这两种情况下取消订单，都会让"钱在平台、单在本地消失"，口径与
 # ``tasks.orders.close_expired_orders`` 保持一致。
@@ -43,6 +40,8 @@ def initial_order_status(payment_method: str, order_type: str = "purchase") -> s
 
 def is_payable_order(order: Order) -> bool:
     """订单当前是否可以被客户支付（普通订单 + 尚未收款的续费单）。"""
+    if order.payment_status != "unpaid":
+        return False
     if order.status == "pending_payment":
         return True
     return order.order_type == "renewal" and order.status == "renewal" and order.renewal_completed_at is None
@@ -67,6 +66,8 @@ def ensure_order_cancellable(db: Session, order: Order) -> None:
     仍可能到达，本地只能把订单从"已取消"再改回"已付款"，账面会乱。宁可让调用方
     先等支付结果或先到财务核查，也不允许在钱没落定的时候关单。
     """
+    if order.payment_status != "unpaid":
+        raise HTTPException(status_code=409, detail="订单已收款或已批准赊账，不能直接取消")
     payment = active_payment_order(db, order.id)
     if not payment:
         return
@@ -84,11 +85,9 @@ def ensure_order_cancellable(db: Session, order: Order) -> None:
 def ensure_payment_settled(order: Order) -> None:
     """确认/交付前的收款闸门。
 
-    线下转账与对公付款（``contact_manager``）现实里就是"先确认、后到账"，因此给它
-    留了口子；余额和在线支付必须先收到钱，否则等于先发货后收钱，系统也不会提醒欠款。
-    线下单是否已收款由审计文案里的"收款状态"留痕，方便财务事后对。
+    联系经理只是意向，必须有实际到账或单独的管理员赊账审批。
     """
-    if order.payment_method == "contact_manager":
+    if order.payment_method == "contact_manager" and order.payment_status == CREDIT_APPROVED:
         return
     if order.payment_status in PAID_PAYMENT_STATUSES:
         return
@@ -98,7 +97,7 @@ def ensure_payment_settled(order: Order) -> None:
     )
 
 
-def settle_renewal(db: Session, order: Order, payment_status: str) -> CustomerLine:
+def settle_renewal(db: Session, order: Order, payment_status: str, *, confirmed_expiry=None) -> CustomerLine:
     """续费订单收款/人工确认后延长线路。
 
     幂等：``renewal_completed_at`` 已写入时直接返回，重复回调不会叠加天数。
@@ -121,7 +120,7 @@ def settle_renewal(db: Session, order: Order, payment_status: str) -> CustomerLi
     if line.status == "deleted":
         raise HTTPException(status_code=409, detail="线路已删除，不能续费")
     now = utcnow()
-    line.expires_at = max(line.expires_at, now) + timedelta(days=order.billing_days)
+    line.expires_at = confirmed_expiry or max(line.expires_at, now) + timedelta(days=order.billing_days)
     # 到期与停用两种「不能用」的状态，续费收款后都自动恢复使用（2026-11-30 玖夜确认）：
     # 客户已经付了钱，没有理由让他再去催一次人工复效。
     # 只排除 deleted（已删除，下面已提前拦掉）。
@@ -155,7 +154,7 @@ def settle_upgrade(db: Session, order: Order, payment_status: str) -> CustomerLi
     口径（2026-11-13 玖夜确认）：
     - 只补差价 =（目标单价 − 原单价）× 原订单周期倍数，**不按剩余天数折算**；
     - **到期时间完全不变**，升级不重新计时；
-    - 原住宅 IP 保留，社交/直播只是多一层中转；中转没配好时线路标待配中转，
+    - 原住宅 IP 保留，社交/直播只是多一层中转；中转没配好时订单标待配中转，
       客户继续用原来的直连地址，不会断。
 
     幂等：``renewal_completed_at`` 已写入时直接返回。续费与升级共用这个标记，
@@ -184,15 +183,16 @@ def settle_upgrade(db: Session, order: Order, payment_status: str) -> CustomerLi
     from app.services.transit_service import requires_transit
 
     now = utcnow()
-    line.product_id = target.id
-    if line.status == "expired":
-        line.status = "active"
-    # 到期时间不动：升级只换交付方式，不重算周期。
-    needs_transit = requires_transit(target.resource_category)
-    if needs_transit:
-        # 先标待配中转：中转没配好之前不能宣称已开通，否则客户拿到地址连不上。
-        line.status = "pending_transit"
+    if line.status != "active" or line.expires_at <= now or line.product_id != order.previous_product_id:
+        raise HTTPException(status_code=409, detail="原线路权益已变化，请核对后再升级")
+    if requires_transit(target.resource_category):
+        # 订阅只读 active 线路，提前改线路状态或产品都会让原权益消失。
+        order.status = "pending_transit"
+        order.payment_status = payment_status
+        order.confirmed_at = now
+        return line
 
+    line.product_id = target.id
     order.status = "completed"
     order.payment_status = payment_status
     order.renewal_completed_at = now

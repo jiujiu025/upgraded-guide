@@ -14,8 +14,8 @@ import {
   releaseIpAsset, setIpAssetNoteColor,
 } from '../api'
 
-const STATUS_LABELS = { idle: '空闲', reserved: '已占位', in_use: '使用中', disabled: '已停用' }
-const STATUS_TONE = { idle: 'ok', reserved: 'warn', in_use: 'info', disabled: 'bad' }
+const STATUS_LABELS = { idle: '空闲', reserved: '已占位', in_use: '使用中', disabled: '已停用', refund_hold: '退款待处置', release_check: '到期待核查' }
+const STATUS_TONE = { idle: 'ok', reserved: 'warn', in_use: 'info', disabled: 'bad', refund_hold: 'warn', release_check: 'warn' }
 const SOURCE_LABELS = { supplier: '上游采购', manual: '手动录入' }
 // 标签色：与客户中心同一套取值（蓝黄绿紫），IP 台账上也有自己的标签，方便运营按用途分组
 const NOTE_COLORS = [
@@ -26,11 +26,17 @@ const NOTE_COLORS = [
 ]
 const DAY = 86400000
 
+function assetDate(value) {
+  // 后端按 UTC 存储，返回的时间可能没有时区；按浏览器本地时间解析会提前禁用转发。
+  const naive = typeof value === 'string' && /^\d{4}-\d{2}-\d{2}T[\d:.]+$/.test(value)
+  return new Date(naive ? `${value}Z` : value)
+}
+
 // 到期紧急度：颜色只用来提示"要不要现在处理"，所以只分四档，临界值写在一处好调。
 // ≤0 是已过期（必须立刻处理），≤3 天是催办，≤14 天是提前量，其余只是告知。
 function expiryState(value) {
   if (!value) return null
-  const time = new Date(value).getTime()
+  const time = assetDate(value).getTime()
   if (Number.isNaN(time)) return null
   const days = Math.ceil((time - Date.now()) / DAY)
   if (days <= 0) return { days: 0, tone: 'critical', text: '已过期' }
@@ -50,7 +56,8 @@ const busy = ref(false)
 const error = ref('')
 const notice = ref('')
 
-const filters = reactive({ status: '', source: '', country_code: '', segment: '', keyword: '', note_color: '' })
+const emptyFilters = { status: '', source: '', country_code: '', segment: '', keyword: '', note_color: '' }
+const filters = reactive({ ...emptyFilters })
 const selected = ref(new Set())
 
 const panels = ref([])
@@ -72,7 +79,10 @@ const assignTarget = ref(null)
 const assignForm = reactive({ customer_id: '', line_id: null, note: '' })
 
 const selectedCount = computed(() => selected.value.size)
-const allChecked = computed(() => assets.value.length > 0 && assets.value.every((item) => selected.value.has(item.id)))
+const needsReview = (asset) => ['refund_hold', 'release_check'].includes(asset.status)
+const canForward = (asset) => !needsReview(asset) && asset.status !== 'disabled' && expiryState(asset.expires_at)?.days !== 0
+const forwardable = computed(() => assets.value.filter(canForward))
+const allChecked = computed(() => forwardable.value.length > 0 && forwardable.value.every((item) => selected.value.has(item.id)))
 const pageCount = computed(() => Math.max(1, Math.ceil(total.value / pageSize)))
 
 // 到期看板走服务端：summary 给的是全池口径（翻页不会变），点进去按 expiring_days 过滤，
@@ -93,7 +103,9 @@ function fail(message) {
   notice.value = ''
 }
 
+let requestId = 0
 async function load() {
+  const current = ++requestId
   loading.value = true
   try {
     const params = { page: page.value, page_size: pageSize }
@@ -102,21 +114,35 @@ async function load() {
     const [list, stats, facet, panelList] = await Promise.all([
       getIpAssets(params), getIpPoolSummary(), getIpPoolFacets(), getTransitPanels(),
     ])
+    // 快速切换筛选时，旧列表不能覆盖刚打开的待处置队列。
+    if (current !== requestId) return
     assets.value = list.data.items || []
+    for (const item of assets.value) if (!canForward(item)) selected.value.delete(item.id)
     total.value = list.data.total || 0
     summary.value = stats.data
     facets.value = facet.data
     panels.value = (panelList.data || []).filter((item) => item.is_enabled)
   } catch (err) {
-    fail(err.userMessage || 'IP 资源池加载失败')
+    if (current === requestId) {
+      assets.value = []
+      total.value = 0
+      fail(err.userMessage || 'IP 资源池加载失败')
+    }
   } finally {
-    loading.value = false
+    if (current === requestId) loading.value = false
   }
 }
 
 function resetPage() {
   page.value = 1
   load()
+}
+
+function showRefunds() {
+  Object.assign(filters, emptyFilters, { status: 'refund_hold' })
+  onlyDue.value = false
+  selected.value.clear()
+  resetPage()
 }
 
 function toggle(id) {
@@ -128,7 +154,7 @@ function toggle(id) {
 
 function toggleAll() {
   if (allChecked.value) selected.value = new Set()
-  else selected.value = new Set(assets.value.map((item) => item.id))
+  else selected.value = new Set(forwardable.value.map((item) => item.id))
 }
 
 function openForward() {
@@ -232,12 +258,20 @@ async function toggleDisabled(asset) {
 }
 
 async function release(asset) {
+  if (busy.value) return
+  const pending = needsReview(asset)
+  const endpoint = asset.port ? `${asset.ip}:${asset.port}` : asset.ip
+  if (pending && !window.confirm(`确认已核实 ${endpoint} 的上游及原连接均已停用？\n释放后，有效资源可重新分配，过期资源保持停用。此操作不会向上游退订。`)) return
+  busy.value = true
   try {
-    await releaseIpAsset(asset.id)
-    flash(`${asset.ip} 已释放回池`)
+    const { data } = await releaseIpAsset(asset.id, pending, asset.updated_at)
+    flash(`${asset.ip} ${data.status === 'disabled' ? '已失效，保持停用' : '已释放回池'}`)
+    if (page.value > 1 && assets.value.length === 1 && filters.status === asset.status) page.value--
     await load()
   } catch (err) {
     fail(err.userMessage || '释放失败')
+  } finally {
+    busy.value = false
   }
 }
 
@@ -280,7 +314,7 @@ async function copyLink(link) {
 
 function dateTime(value, withTime = true) {
   if (!value) return '—'
-  const parsed = new Date(value)
+  const parsed = assetDate(value)
   if (Number.isNaN(parsed.getTime())) return '—'
   return parsed.toLocaleString('zh-CN', withTime
     ? { hour12: false }
@@ -316,6 +350,12 @@ onMounted(load)
       <div><span>使用中</span><strong>{{ summary.in_use }}</strong><small>已分配给客户</small></div>
       <div><span>上游采购 / 手动</span><strong>{{ summary.supplier }} / {{ summary.manual }}</strong><small>来源构成</small></div>
       <div><span>已转发</span><strong>{{ summary.forwarded }}</strong><small>挂在中转面板上</small></div>
+      <button type="button" class="ip-due ip-refunds" :data-tone="summary.refund_hold ? 'warn' : 'calm'"
+        :aria-pressed="filters.status === 'refund_hold'" @click="showRefunds">
+        <span>退款待处置</span>
+        <strong>{{ summary.refund_hold || 0 }}</strong>
+        <small>查看全部 <ArrowRight :size="12" /></small>
+      </button>
       <button type="button" class="ip-due" :data-tone="dueCount ? (dueUrgent ? 'risk' : 'warn') : 'calm'"
         :title="dueCount ? '只看 7 天内到期与已过期的 IP（全池口径）' : '当前没有 7 天内到期的 IP'"
         @click="onlyDue = !onlyDue; resetPage()">
@@ -389,16 +429,17 @@ onMounted(load)
     </div>
 
     <div class="ip-toolbar">
-      <button class="ip-check" type="button" :disabled="!assets.length" @click="toggleAll">
+      <button class="ip-check" type="button" :disabled="loading || !forwardable.length" @click="toggleAll">
         <component :is="allChecked ? SquareCheck : Square" :size="15" />{{ allChecked ? '取消全选' : '全选本页' }}
       </button>
       <span class="ip-hint">已选 {{ selectedCount }} 条 · 共 {{ total }} 条<template v-if="onlyDue || filters.note_color || filters.country_code"> · 已按条件过滤</template></span>
-      <button class="ip-primary" type="button" :disabled="!selectedCount" @click="openForward">
+      <button class="ip-primary" type="button" :disabled="loading || !selectedCount" @click="openForward">
         <ArrowRight :size="14" />转发到面板
       </button>
     </div>
 
     <p v-if="loading" class="ip-empty">正在读取资源池…</p>
+    <p v-else-if="!assets.length && filters.status === 'refund_hold'" class="ip-empty">当前筛选下没有退款待处置的 IP。</p>
     <p v-else-if="!assets.length" class="ip-empty">还没有 IP。上游采购成功后会自动入池；上游没有的号段可以用「手动录入」补。</p>
     <div v-else class="ip-table">
       <div class="ip-tr ip-th">
@@ -407,7 +448,7 @@ onMounted(load)
       </div>
       <div v-for="item in visibleAssets" :key="item.id" class="ip-tr" :data-state="expiryState(item.expires_at)?.tone">
         <span>
-          <button class="ip-check" type="button" :aria-label="`选择 ${item.ip}`" @click="toggle(item.id)">
+          <button class="ip-check" type="button" :disabled="!canForward(item)" :aria-label="`选择 ${item.ip}`" @click="toggle(item.id)">
             <component :is="selected.has(item.id) ? SquareCheck : Square" :size="15" />
           </button>
         </span>
@@ -417,7 +458,7 @@ onMounted(load)
         </span>
         <span class="ip-origin">
           <em class="ip-badge" :data-tone="item.source === 'manual' ? 'tag' : 'plain'">{{ item.source_label }}</em>
-          <em v-if="item.source_ref" class="ip-tag" :title="item.source_ref">{{ item.source_ref }}</em>
+          <em v-if="item.source_ref" class="ip-tag" :class="{ 'ip-reference': needsReview(item) }" :title="item.source_ref">{{ item.source_ref }}</em>
         </span>
         <!-- 备注：客户/运营自己写的用途说明，有标签色就带上色点，和客户中心的约定一致 -->
         <span class="ip-remark">
@@ -455,7 +496,9 @@ onMounted(load)
           <em class="ip-badge" :data-tone="STATUS_TONE[item.status] || 'info'">{{ STATUS_LABELS[item.status] || item.status }}</em>
         </span>
         <span><b>{{ item.customer_name || '—' }}</b>
+          <small v-if="needsReview(item) && item.order_id">订单 #{{ item.order_id }}</small>
           <small v-if="item.line_id">线路 #{{ item.line_id }}</small>
+          <small v-else-if="needsReview(item) && item.last_line_id">原线路 #{{ item.last_line_id }}</small>
           <small v-else-if="item.customer_id">客户 #{{ item.customer_id }}</small>
           <small v-else>未分配</small>
         </span>
@@ -466,15 +509,17 @@ onMounted(load)
         <span v-else class="ip-muted">不限期</span>
         <span v-if="item.forward" class="ip-forward">
           <b>{{ item.forward.vps_name }}<i>:{{ item.forward.inbound_port }}</i></b>
-          <button v-if="item.forward.node_link" class="ip-link" type="button" @click="copyLink(item.forward.node_link)">
+          <button v-if="item.forward.node_link && canForward(item)" class="ip-link" type="button" @click="copyLink(item.forward.node_link)">
             <Copy :size="12" />复制链接
           </button>
         </span>
         <span v-else class="ip-muted">未转发</span>
         <span class="ip-ops">
-          <button v-if="!item.customer_id && item.status !== 'disabled'" class="ip-mini ip-mini--accent" type="button" @click="openAssign(item)">分配</button>
-          <button v-if="item.customer_id" class="ip-mini" type="button" @click="release(item)">释放</button>
-          <button v-if="item.status !== 'in_use'" class="ip-mini" type="button" @click="toggleDisabled(item)">{{ item.status === 'disabled' ? '启用' : '停用' }}</button>
+          <button v-if="!item.customer_id && item.status === 'idle'" class="ip-mini ip-mini--accent" type="button" @click="openAssign(item)">分配</button>
+          <button v-if="item.status === 'in_use' || needsReview(item)" class="ip-mini" type="button" :disabled="busy" @click="release(item)">
+            {{ needsReview(item) ? '核实并释放' : '释放' }}
+          </button>
+          <button v-if="['idle','disabled'].includes(item.status)" class="ip-mini" type="button" @click="toggleDisabled(item)">{{ item.status === 'disabled' ? '启用' : '停用' }}</button>
         </span>
       </div>
     </div>
@@ -584,7 +629,7 @@ onMounted(load)
 .ip-ghost{border:1px solid #ccdad5;background:#fff;color:#2c5850}
 .ip-primary{background:#227f70;color:#fff}
 .ip-primary:disabled,.ip-ghost:disabled{opacity:.5;cursor:not-allowed}
-.ip-stats{display:grid;grid-template-columns:repeat(5,1fr) auto;border:1px solid #d8e2df;border-radius:6px;background:#f9fbfa;margin-bottom:12px}
+.ip-stats{display:grid;grid-template-columns:repeat(5,1fr) auto auto;border:1px solid #d8e2df;border-radius:6px;background:#f9fbfa;margin-bottom:12px}
 .ip-stats>div{padding:13px 15px;border-right:1px solid #e2e9e6;display:grid;gap:3px}
 .ip-stats>div:last-of-type{border-right:1px solid #e2e9e6}
 .ip-stats span{font-size:10px;color:#74857f}
@@ -604,6 +649,10 @@ onMounted(load)
 .ip-due[data-tone="risk"] strong{color:#a8341f}
 .ip-due[data-tone="risk"] small{color:#a8725f}
 .ip-due[data-tone="risk"]:hover{background:#fdeeea}
+.ip-refunds{min-width:118px;border-radius:0}
+.ip-refunds small{display:flex;align-items:center;gap:4px}
+.ip-refunds[aria-pressed="true"]{box-shadow:inset 0 -2px #227f70}
+.ip-check:disabled{cursor:not-allowed;opacity:.4}
 .ip-flash{margin:0 0 10px;padding:9px 11px;border-radius:5px;font-size:12px}
 .ip-flash.ok{background:#e8f5ef;color:#1f6b55}
 .ip-flash.bad{background:#fbe9e5;color:#8d3d31}
@@ -631,6 +680,7 @@ onMounted(load)
 .ip-meta{display:block;margin-top:2px;font-size:10px;font-style:normal;color:#7e8f8a;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .ip-origin{display:grid;gap:3px;justify-items:start;min-width:0}
 .ip-tag{max-width:100%;padding:2px 6px;border-radius:4px;background:#fff3cd;color:#8a5a17;font-size:10px;font-style:normal;font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.ip-reference{white-space:normal;overflow-wrap:anywhere}
 .ip-clip{color:#9a6a2c}
 .ip-badge{padding:2px 7px;border-radius:99px;font-size:10px;font-style:normal;font-weight:600;background:#e8efed;color:#4f665f;white-space:nowrap}
 .ip-badge[data-tone="ok"]{background:#e0f2ea;color:#1f6b55}

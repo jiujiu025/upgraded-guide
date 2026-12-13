@@ -65,7 +65,7 @@ def retry_pending_transit(db: Session, *, now: datetime, limit: int = 3,
                           max_attempts: int = 8) -> dict:
     """补做积压的中转。返回统计，供定时任务流水与日志查看。"""
     from app.services.procurement_service import apply_upgrade_transit, deliver_pending_transit
-    from app.services.transit_service import TransitNotConfigured, TransitProvisionError
+    from app.services.transit_service import TransitNotConfigured, TransitProvisionError, restore_purchase_transit
 
     settings = get_settings()
     stats = {"scanned": 0, "attempted": 0, "succeeded": 0, "failed": 0,
@@ -90,6 +90,16 @@ def retry_pending_transit(db: Session, *, now: datetime, limit: int = 3,
             select(TransitProvision).where(TransitProvision.order_id == order.id)
             .order_by(TransitProvision.line_index)
         ).all())
+        if not records and order.order_type == "purchase":
+            db.refresh(order, with_for_update=True)
+            if restore_purchase_transit(db, order):
+                records = list(db.scalars(select(TransitProvision).where(TransitProvision.order_id == order.id)))
+        if not records and order.order_type == "upgrade":
+            # 缺少原出口时第一次配机前就会返回，仍要有记录供后台追踪和退避。
+            record = TransitProvision(order_id=order.id, line_index=1, line_id=order.renewal_line_id)
+            db.add(record)
+            db.flush()
+            records = [record]
         if not records:
             # 没有中转记录 = 采购没落地，不是这个任务的活（交给人工核对上游单号）
             write_log(db, "warning", "transit", "transit_retry_skipped",
@@ -134,10 +144,11 @@ def retry_pending_transit(db: Session, *, now: datetime, limit: int = 3,
         db.commit()
         touched_vps |= vps_ids
 
+        previous_attempts = {row.id: row.attempt_count or 0 for row in due_records}
         try:
             if order.order_type == "upgrade":
                 outcome = apply_upgrade_transit(db, order.id)
-                ok = outcome != "pending_transit"
+                ok = outcome == "active"
                 detail = f"升级结果={outcome}"
             else:
                 created = deliver_pending_transit(db, order, actor=None)
@@ -159,6 +170,10 @@ def retry_pending_transit(db: Session, *, now: datetime, limit: int = 3,
                       detail=detail[:800], order_id=order.id)
         else:
             stats["failed"] += 1
+            for item in due_records:
+                if (item.attempt_count or 0) <= previous_attempts[item.id]:
+                    item.attempt_count = previous_attempts[item.id] + 1
+                    item.last_attempt_at = now
             write_log(db, "error", "transit", "transit_retry_failed",
                       f"订单 {order.order_no} 自动重试中转仍失败",
                       detail=f"{detail}\n下次自动重试将在 "

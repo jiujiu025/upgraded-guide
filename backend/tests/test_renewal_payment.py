@@ -6,6 +6,7 @@
 2. 续费单接余额/在线支付：付款成功即延长线路到期时间，不再依赖管理员二次确认；
    退款则回退天数并冲销佣金。
 """
+from uuid import uuid4
 from datetime import timedelta
 
 import pytest
@@ -21,6 +22,10 @@ from app.models import (
     Customer, CustomerLine, Node, Order, Product, Region, SalesCommissionEntry, User, WalletAccount,
 )
 from app.models.base import Base, utcnow
+from app.models import IpAsset, Notification, Supplier
+from app.services import renewal_service
+from app.suppliers.base import RenewalResult, ProxyAccount
+from app.tasks.lines import expire_lines, line_expiry_reminders
 from app.services.registration_service import registration_rate_limiter
 
 
@@ -93,6 +98,134 @@ def create_renewal(client, headers, payment_method, billing_days=30):
     )
     assert response.status_code == 200, response.text
     return response.json()
+
+
+@pytest.mark.parametrize("result", ["success", "failure", "timeout"])
+def test_supplier_renewal_rechecks_without_second_charge(api, monkeypatch, result):
+    """迟到的成功只查原账号，不能再次发起续费或提前发送完成通知。"""
+    db, line = api.db, api.line
+    old = line.expires_at
+    new = old + timedelta(days=30)
+    supplier = Supplier(code="test", name="模拟", base_url="https://example.invalid", secret_ref="test", adapter_type="test")
+    db.add(supplier)
+    db.flush()
+    line.static_ip = "192.0.2.1"
+    asset = IpAsset(ip=line.static_ip, port=1080, line_id=line.id, customer_id=line.customer_id, status="in_use",
+                    supplier_id=supplier.id, source="supplier", supplier_account_id="102", expires_at=old)
+    db.add(asset)
+    db.commit()
+    calls = []
+    class Fake:
+        def renew_static_ip(self, **params):
+            calls.append(params)
+            if result == "timeout":
+                raise TimeoutError()
+            return RenewalResult(order_number="TEST", expires=(("102", new if result == "success" else None),))
+
+        def list_sub_accounts(self, **params):
+            return [ProxyAccount(external_id="102", username="test", password="test", ip=asset.ip,
+                                 port=asset.port, expires_at=new)], 1
+
+    monkeypatch.setattr(renewal_service, "auto_procurement_enabled", lambda db: True)
+    monkeypatch.setattr(renewal_service, "build_supplier_adapter", lambda *a: Fake())
+    queued = []
+    monkeypatch.setattr("app.api.finance_routes.run_renewal", queued.append)
+    headers = login(api, "customer_a", CUSTOMER_PASSWORD)
+    oid = create_renewal(api, headers, "balance")["id"]
+    response = api.post(f"/api/wallet/orders/{oid}/pay-balance", json={"idempotency_key": str(uuid4())}, headers=headers)
+    assert response.json()["status"] == "renewal_pending" and queued == [oid]
+    renewal_service.process_renewal(db, oid)
+    renewal_service.process_renewal(db, oid)
+    assert calls == [{"sub_account_ids": ["102"], "timelen": 1}]
+    if result != "success":
+        assert db.get(Order, oid).status == "renewal_exception" and line.expires_at == asset.expires_at == old
+        assert db.scalar(select(Notification.id).where(Notification.user_id == api.users["admin"].id,
+                                                      Notification.category == "renewal"))
+        assert not db.scalar(select(Notification.id).where(Notification.title == "线路续费已完成"))
+        if result == "failure":
+            return
+        renewal_service.process_renewal(db, oid, verify_only=True)
+        renewal_service.process_renewal(db, oid, verify_only=True)
+    assert db.get(Order, oid).status == "completed" and line.expires_at == asset.expires_at == new
+    assert len(calls) == 1 and db.query(Notification).filter_by(title="线路续费已完成").count() == 1
+
+
+def test_expired_supplier_account_rechecked_before_payment_and_callback(api, monkeypatch):
+    """下单后上游回收了原子账号：未知时暂停，确认不可用时要求同意换号，迟到款只转核查。"""
+    db, line = api.db, api.line
+    line.static_ip, line.status, line.expires_at = "192.0.2.8", "expired", utcnow() - timedelta(hours=1)
+    supplier = Supplier(code="test", name="模拟", base_url="https://example.invalid", secret_ref="test", adapter_type="test")
+    db.add(supplier)
+    db.flush()
+    asset = IpAsset(ip=line.static_ip, port=1080, last_line_id=line.id, status="idle", supplier_id=supplier.id,
+                    supplier_account_id="102", expires_at=utcnow() + timedelta(days=1))
+    db.add(asset)
+    db.commit()
+    calls = []
+
+    class Fake:
+        def list_sub_accounts(self, **params):
+            calls.append(params)
+            if len(calls) == 1:
+                return [ProxyAccount(external_id="102", username="test", password="test", ip=asset.ip,
+                                     port=asset.port, expires_at=asset.expires_at)], 1
+            if len(calls) == 2:
+                raise TimeoutError()
+            return [], 0
+
+    monkeypatch.setattr(renewal_service, "build_supplier_adapter", lambda *a: Fake())
+    headers = login(api, "customer_a", CUSTOMER_PASSWORD)
+    oid = create_renewal(api, headers, "balance")["id"]
+    url = f"/api/wallet/orders/{oid}/pay-balance"
+    assert api.post(url, json={"idempotency_key": str(uuid4())}, headers=headers).status_code == 409
+    response = api.post(url, json={"idempotency_key": str(uuid4())}, headers=headers)
+    assert response.json()["detail"]["code"] == "replacement_required"
+    assert db.scalar(select(WalletAccount)).balance_cents == 100000
+    order = db.get(Order, oid)
+    renewal_service.start_renewal(db, order, "paid", callback=True)
+    assert order.status == "renewal_exception" and order.payment_status == "paid"
+    assert asset.status == "idle" and asset.line_id is None and line.status == "expired"
+    assert calls == [{"sub_account_ids": ["102"]}] * 4
+
+
+def test_expired_reassigned_ip_requires_customer_confirmation_before_charge(api, monkeypatch):
+    line, db = api.line, api.db
+    now = utcnow()
+    line.static_ip, line.expires_at = "192.0.2.2", now - timedelta(minutes=1)
+    asset = IpAsset(ip=line.static_ip, line_id=line.id, customer_id=line.customer_id, status="in_use", expires_at=now)
+    db.add(asset)
+    db.commit()
+    expire_lines(db, now=now)
+    db.commit()
+    assert asset.status == "disabled" and asset.line_id is None and asset.last_line_id == line.id
+    asset.status, asset.line_id, asset.customer_id = "in_use", 222, 333
+    db.commit()
+    headers = login(api, "customer_a", CUSTOMER_PASSWORD)
+    order = create_renewal(api, headers, "balance")
+    assert order["status"] == "replacement_required"
+    endpoint = f"/api/wallet/orders/{order['id']}/pay-balance"
+    payload = {"idempotency_key": str(uuid4())}
+    assert api.post(endpoint, json=payload, headers=headers).status_code == 409
+    assert db.scalar(select(WalletAccount)).balance_cents == 100000
+    confirm = f"/api/customer/orders/{order['id']}/confirm-replacement"
+    assert api.post(confirm, headers=login(api, "sales_a", SALES_PASSWORD)).status_code == 403
+    assert api.post(confirm, headers=headers).status_code == 200
+    queued = []
+    monkeypatch.setattr("app.api.finance_routes.run_auto_procure_in_background", queued.append)
+    assert api.post(endpoint, json=payload, headers=headers).status_code == 200 and queued == [order["id"]]
+    db.expire_all()
+    assert (asset.line_id, asset.customer_id) == (222, 333) and line.status == "expired"
+
+
+def test_reminder_buckets_repeat_after_a_new_expiry(api):
+    for _ in range(2):
+        for days in [7, 3, 1]:
+            args = dict(now=api.line.expires_at - timedelta(days=days), reminder_days=(7, 3, 1))
+            assert line_expiry_reminders(api.db, **args)["sent"] == 1
+            api.db.commit()
+            assert line_expiry_reminders(api.db, **args)["sent"] == 0
+        api.line.expires_at += timedelta(days=30)
+        api.db.commit()
 
 
 def test_balance_renewal_extends_line_and_accrues_commission(api):

@@ -134,21 +134,23 @@ class GlobalProxyAdapter:
         method = "POST" if form is not None else "GET"
         response = None
         last_error = None
-        for attempt in range(1, self._max_attempts + 1):
+        # 写请求没有上游幂等键。即使只收到超时也可能已扣款，只读查询才可自动重试。
+        attempts = 1 if path in {BUY_ORDER_ENDPOINT, RENEW_ORDER_ENDPOINT, REFUND_ENDPOINT} else self._max_attempts
+        for attempt in range(1, attempts + 1):
             try:
                 response = self._client.request(method, path, params=params, data=form, headers={"token": self._api_key})
                 logger.info("供应商只读请求完成 method=%s path=%s status=%s attempt=%s", method, path, response.status_code, attempt)
             except httpx.TimeoutException as exc:
                 last_error = SupplierTimeoutError("供应商请求超时")
                 logger.warning("供应商只读请求超时 method=%s path=%s attempt=%s", method, path, attempt)
-                if attempt == self._max_attempts:
+                if attempt == attempts:
                     raise last_error from exc
                 self._wait_before_retry(method, path, attempt)
                 continue
             except httpx.HTTPError as exc:
                 last_error = SupplierUnavailableError("供应商服务不可用")
                 logger.warning("供应商只读请求失败 method=%s path=%s attempt=%s", method, path, attempt)
-                if attempt == self._max_attempts:
+                if attempt == attempts:
                     raise last_error from exc
                 self._wait_before_retry(method, path, attempt)
                 continue
@@ -158,7 +160,7 @@ class GlobalProxyAdapter:
                 last_error = SupplierUnavailableError("供应商服务不可用")
             else:
                 break
-            if attempt == self._max_attempts:
+            if attempt == attempts:
                 raise last_error
             self._wait_before_retry(method, path, attempt, response)
         if response is None:
@@ -492,10 +494,13 @@ class GlobalProxyAdapter:
             raise SupplierInvalidResponseError("供应商购买响应结构无效")
         accounts = tuple(self._account_from_row(row) for row in data["sub_accounts"])
         if len(accounts) != quantity:
-            # 数量对不上是真金白银的问题：不猜，交给采购状态机人工处理。
-            raise SupplierInvalidResponseError(
+            # 数量不符仍然是异常，但短供时保留已确认的原单号和子账号，供采购服务部分交付。
+            error = SupplierInvalidResponseError(
                 f"上游返回子账号数量不符：下单 {quantity}，返回 {len(accounts)}"
             )
+            if 0 < len(accounts) < quantity and data["order_number"].strip():
+                error.partial_result = PurchaseResult(order_number=data["order_number"], accounts=accounts)
+            raise error
         return PurchaseResult(order_number=data["order_number"], accounts=accounts)
 
     def renew_static_ip(

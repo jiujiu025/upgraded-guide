@@ -75,7 +75,10 @@ def api():
     db.add(node)
     db.flush()
     expires = datetime.now(timezone.utc).replace(tzinfo=None) + timedelta(days=20)
-    line = CustomerLine(customer_id=customer.id, node_id=node.id,
+    purchase = Order(order_no="ORD-BASE", customer_id=customer.id, product_id=products["static_residential"].id, amount=60, status="delivered")
+    db.add(purchase)
+    db.flush()
+    line = CustomerLine(customer_id=customer.id, node_id=node.id, order_id=purchase.id,
                         product_id=products["static_residential"].id,
                         static_ip="10.0.0.9", started_at=datetime.utcnow(),
                         expires_at=expires, status="active")
@@ -164,8 +167,8 @@ def test_customer_cannot_upgrade_others_line(api):
     assert response.status_code == 404
 
 
-def test_balance_payment_switches_product_and_keeps_expiry(api):
-    """客户自己付差价：付完立即切产品线，到期日一动不动。"""
+def test_balance_payment_preserves_product_until_transit_ready(api):
+    """客户自己付差价：中转成功前原线路仍可用。"""
     db = api["db"]
     expires_before = db.get(CustomerLine, api["line"].id).expires_at
     created = create_upgrade(api, api["customer_headers"], target="social_media", method="balance").json()
@@ -179,10 +182,10 @@ def test_balance_payment_switches_product_and_keeps_expiry(api):
     db.expire_all()
     line = db.get(CustomerLine, api["line"].id)
     order = db.get(Order, created["id"])
-    assert line.product_id == api["products"]["social_media"].id
+    assert line.product_id == api["products"]["static_residential"].id
     assert line.expires_at == expires_before
-    assert line.status == "pending_transit"
-    assert order.status == "completed"
+    assert line.status == "active"
+    assert order.status == "pending_transit"
 
 
 def test_sales_can_upgrade_customer_line(api):

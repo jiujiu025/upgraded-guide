@@ -20,7 +20,7 @@ from datetime import datetime, timedelta
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.models import Customer, CustomerLine, Notification, Product
+from app.models import Customer, CustomerLine, Notification, Product, IpAsset, Order, TransitProvision
 from app.services.order_service import add_notification
 
 MAX_BATCH = 500
@@ -42,12 +42,28 @@ def expire_lines(db: Session, *, now: datetime, grace_hours: int = 0, limit: int
         )
         .order_by(CustomerLine.expires_at)
         .limit(limit)
+        .with_for_update(of=CustomerLine, skip_locked=True).execution_options(populate_existing=True)
     ).all()
 
     expired = 0
     notified = 0
     for line, customer in rows:
+        if db.scalar(select(Order.id).where(Order.renewal_line_id == line.id,
+                Order.status.in_(("renewal_pending", "renewal_exception")))):
+            # 已收款而上游结果未定时，不能将同一个出口重新分配给别人。
+            continue
         line.status = "expired"
+        for asset in db.scalars(select(IpAsset).where(IpAsset.line_id == line.id,
+                IpAsset.customer_id == line.customer_id, IpAsset.status == "in_use").with_for_update()):
+            asset.last_line_id = line.id
+            asset.line_id = asset.order_id = asset.customer_id = None
+            # 旧的直连地址或面板入站可能仍可用；未证明已停用前不可再次分配。
+            if asset.expires_at and asset.expires_at <= now:
+                asset.status = "disabled"
+            elif line.node_link or db.scalar(select(TransitProvision.id).where(TransitProvision.line_id == line.id)):
+                asset.status = "release_check"
+            else:
+                asset.status = "idle"
         expired += 1
         if not customer.user_id:
             continue
@@ -116,11 +132,15 @@ def line_expiry_reminders(db: Session, *, now: datetime, reminder_days: tuple[in
                 Notification.content.contains(base_marker),
             )
         ).all()
-        if any(bucket_marker in content for content in existing):
+        cycle = f"{line.expires_at:%Y-%m-%d}"
+        if any(bucket_marker in content and cycle in content for content in existing):
             already_sent += 1
             continue
         # 旧的惰性提醒只覆盖 7 天档，且不带档位后缀；视同最大档已发过。
-        if bucket == thresholds[-1] and any("（剩余" not in content for content in existing):
+        if bucket == thresholds[-1] and any("（剩余" not in content and (cycle in content or "到期日" not in content)
+                                             for content in existing) and not db.scalar(select(Order.id).where(
+                                                 Order.renewal_line_id == line.id, Order.order_type == "renewal",
+                                                 Order.renewal_completed_at.is_not(None))):
             already_sent += 1
             continue
         add_notification(

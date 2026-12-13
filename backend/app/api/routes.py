@@ -16,7 +16,7 @@ from app.core.client_ip import get_client_ip
 from app.core.timeutil import local_date_of, local_day_range_utc
 from app.db import get_db
 from app.models import (
-    AuthSession, CatalogCityOption, CatalogListing, Customer, CustomerLine, HealthIncident, Node, Notification, Order, PaymentOrder, PaymentRefund, Procurement, Product, ProductSupplyRule, Region, ResourcePool, RetailPriceRule,
+    AuthSession, CatalogCityOption, CatalogListing, Customer, CustomerLine, HealthIncident, Node, Notification, Order, PaymentOrder, Procurement, Product, ProductSupplyRule, Region, ResourcePool, RetailPriceRule,
     SalesInviteCode, SalesLoginEvent, SupplierIpSegmentSnapshot, SupplierProduct, SupplierQuote, SupplierRegion, User,
 )
 from app.schemas.common import (
@@ -36,20 +36,22 @@ from app.services.customer_scope import get_customer_profile, scoped_customer_id
 from app.services.customer_email import ensure_unique_customer_email
 from app.services.customer_view import balance_cents_of, customer_view, customer_views
 from app.services.health_service import check_node
-from app.services.procurement_service import run_auto_procure_in_background
+from app.services.procurement_service import run_auto_procure_in_background, run_upgrade_transit_in_background
+from app.services.refund_service import RefundEvent as PaymentRefund
+from app.services.renewal_service import original_resource, process_renewal
 from app.services.order_service import (
     TERMINAL_ORDER_STATUSES, add_notification, calculate_order_price, claim_delivery_slot,
     ensure_order_cancellable, ensure_payment_settled, ensure_sales_user, initial_order_status,
     notify_order_parties, settle_renewal, settle_upgrade,
 )
 from app.services.pricing_service import (
-    SELLABLE_PERIODS, PricingError, monthly_price_for, periods_of, unit_price_for,
+    BASE_PERIOD_DAYS, SELLABLE_PERIODS, PricingError, monthly_price_for, periods_of, unit_price_for,
 )
 from app.services.invite_code_service import (
     create_invite_code, disable_codes_of_sales, disable_invite_code, lookup_active_code, normalize_code,
 )
 from app.data.site_catalog import (
-    CATEGORY_TO_LINE, LINE_LABELS, LINE_ORDER, LINE_SUBTITLES, LIVE_SPEC_LABELS, continent_of,
+    ACTIVE_CATEGORIES, CATEGORY_TO_LINE, LINE_LABELS, LINE_ORDER, LINE_SUBTITLES, LIVE_SPEC_LABELS, continent_of,
     popularity_of,
 )
 from app.services.supplier_service import RESOURCE_CATEGORY_CODES
@@ -272,6 +274,7 @@ def customer_line_payload(db: Session, line: CustomerLine, cache: dict | None = 
     if cache is None:
         cache = {}
     token = issue_token(line.customer_id)
+    usable = line.status == "active" and line.expires_at > utcnow()
     products = cache.setdefault("products", {})
     nodes = cache.setdefault("nodes", {})
     regions = cache.setdefault("regions", {})
@@ -305,24 +308,24 @@ def customer_line_payload(db: Session, line: CustomerLine, cache: dict | None = 
         # 两个正交维度：status 说"服务在不在跑"，life_state 说"到期没到期"。
         # 停用中的线路照样可能是 valid，客户要能一眼看出"是停用，不是过期"。
         "life_state": "expired" if line.expires_at <= utcnow() else "valid",
-        "is_usable": line.status == "active" and line.expires_at > utcnow(),
+        "is_usable": usable,
         "suspended_reason": line.suspended_reason if line.status == "disabled" else None,
         "started_at": line.started_at,
         "expires_at": line.expires_at,
         "customer_note": line.customer_note,
         # 备注标签色（blue/amber/green/purple）；None 表示不设色
         "note_color": line.note_color,
-        "node_link": line.node_link,
-        "subscription_url": line.subscription_url,
-        "node_qr_data": line.node_qr_data,
-        "subscription_qr_data": line.subscription_qr_data,
-        "clash_import": line.subscription_url,
-        "v2ray_import": line.node_link,
-        "nekobox_import": line.subscription_url,
+        "node_link": line.node_link if usable else None,
+        "subscription_url": line.subscription_url if usable else None,
+        "node_qr_data": line.node_qr_data if usable else None,
+        "subscription_qr_data": line.subscription_qr_data if usable else None,
+        "clash_import": line.subscription_url if usable else None,
+        "v2ray_import": line.node_link if usable else None,
+        "nekobox_import": line.subscription_url if usable else None,
         # 二维码由后端按需渲染 SVG：客户扫的是链接本身，不依赖任何第三方图片服务。
         # token 是客户级签名，同一个人所有线路共用一个订阅地址。
-        "node_qr_url": f"/api/sub/{token}/node/{line.id}.svg" if line.node_link else None,
-        "subscription_qr_url": f"/api/sub/{token}/qr.svg" if line.subscription_url else None,
+        "node_qr_url": f"/api/sub/{token}/node/{line.id}.svg" if usable and line.node_link else None,
+        "subscription_qr_url": f"/api/sub/{token}/qr.svg" if usable and line.subscription_url else None,
     }
 
 
@@ -762,8 +765,8 @@ def create_order(payload: OrderIn, db: Session = Depends(get_db), user: User = D
 
 
 @router.post("/orders/{order_id}/confirm", response_model=OrderOut)
-def confirm_order(order_id: int, db: Session = Depends(get_db), user: User = Depends(require_roles("super_admin", "admin"))):
-    return admin_confirm_order(order_id, db, user)
+def confirm_order(order_id: int, background_tasks: BackgroundTasks, db: Session = Depends(get_db), user: User = Depends(require_roles("super_admin", "admin"))):
+    return admin_confirm_order(order_id, background_tasks, db, user)
 
 
 @router.post("/orders/{order_id}/deliver", response_model=CustomerLineOut)
@@ -1106,18 +1109,22 @@ def _build_catalog(db: Session, *, with_price: bool) -> list[dict]:
     2. 池维度：某个池上架了该国家即可见；池级与平台级记录取并集。
     3. 上架了但没报价：仍然出现，展示「暂无报价」且不可下单（这是管理员的有意决定）。
 
-    ``with_price=False`` 时不返回任何金额与 offer，未登录用户拿不到价格。
+    ``with_price=False`` 时保留规格及可购标志，不返回金额。
     """
     regions = _active_regions(db)
     listed = _listed_cells(db)
     known_cells = _all_product_cells(db)
 
-    # 先把每条线上"哪些国家有商品"统计出来，再决定每个格子要不要出现。
-    priced: dict[str, dict[int, list]] = {line: {} for line in LINE_ORDER}
-    for product, region in _catalog_rows(db):
-        line = _site_line_of(product)
-        if line:
-            priced.setdefault(line, {}).setdefault(region.id, []).append(product)
+    rows = _catalog_rows(db)
+    offered_cells = {(_site_line_of(product), region.id) for product, region in rows}
+    # 商品缓存价可能滞后；一次读取真正能报价的月价，访客也按同样的规则计数。
+    monthly_prices = {
+        (category, country): price for category, country, price in db.execute(
+            select(RetailPriceRule.resource_category, RetailPriceRule.country_code, RetailPriceRule.unit_price)
+            .where(RetailPriceRule.billing_days == BASE_PERIOD_DAYS, RetailPriceRule.unit_price > 0,
+                   RetailPriceRule.resource_category.in_(ACTIVE_CATEGORIES))
+        )
+    }
 
     groups: dict[str, dict] = {}
     for line in sorted(LINE_ORDER, key=lambda code: LINE_ORDER[code]):
@@ -1126,8 +1133,7 @@ def _build_catalog(db: Session, *, with_price: bool) -> list[dict]:
             key = (line, region.id)
             if key not in listed:
                 continue  # 人工上架制：没上架就不出现
-            has_offer = region.id in priced.get(line, {})
-            if not has_offer and key in known_cells:
+            if key not in offered_cells and key in known_cells:
                 continue  # 商品被停用：跟随下架，不展示"暂无报价"的假入口
             entries[region.id] = {
                 "id": region.id,
@@ -1147,10 +1153,12 @@ def _build_catalog(db: Session, *, with_price: bool) -> list[dict]:
             "name": LINE_LABELS[line],
             "min_price": None,
             "periods": set(),
+            "sellable_periods": set(),
+            "sellable_min_price": None,
             "in_stock": False,
             "regions": entries,
         }
-    for product, region in _catalog_rows(db):
+    for product, region in rows:
         line = _site_line_of(product)
         group = groups.get(line) if line else None
         if group is None:
@@ -1159,8 +1167,17 @@ def _build_catalog(db: Session, *, with_price: bool) -> list[dict]:
         if entry is None:
             continue
         # 周期档位按商品的 30 天基础价线性派生，与定价服务口径一致。
-        for days in (SELLABLE_PERIODS if product.billing_days == 30 else (product.billing_days,)):
-            group["periods"].add(days)
+        periods = SELLABLE_PERIODS if product.billing_days == BASE_PERIOD_DAYS else (product.billing_days,)
+        group["periods"].update(periods)
+        country = (region.country_code or "").strip().upper()
+        monthly = monthly_prices.get((product.resource_category, country)) if country else None
+        purchasable = bool(product.is_in_stock and monthly is not None and product.billing_days > 0
+                           and product.billing_days % BASE_PERIOD_DAYS == 0)
+        if purchasable:
+            group["sellable_periods"].update(periods)
+            if with_price:
+                current = group["sellable_min_price"]
+                group["sellable_min_price"] = monthly if current is None else min(current, monthly)
         group["in_stock"] = group["in_stock"] or bool(product.is_in_stock)
         entry["in_stock"] = entry["in_stock"] or bool(product.is_in_stock)
         # 未登录也要能选「产品 → 国家 → 规格」，所以 offer 结构照发，只把金额抹掉。
@@ -1175,6 +1192,7 @@ def _build_catalog(db: Session, *, with_price: bool) -> list[dict]:
             "billing_days": product.billing_days,
             "unit_price": price,
             "in_stock": bool(product.is_in_stock),
+            "purchasable": purchasable,
             "spec": LIVE_SPEC_LABELS.get(product.resource_category or ""),
         })
     result = []
@@ -1186,6 +1204,8 @@ def _build_catalog(db: Session, *, with_price: bool) -> list[dict]:
             "subtitle": LINE_SUBTITLES.get(group["code"]),
             "min_price": group["min_price"],
             "periods": sorted(group["periods"]),
+            "sellable_periods": sorted(group["sellable_periods"]),
+            "sellable_min_price": group["sellable_min_price"],
             "region_count": len(group["regions"]),
             "in_stock": group["in_stock"],
             "regions": list(group["regions"].values()),
@@ -1195,11 +1215,18 @@ def _build_catalog(db: Session, *, with_price: bool) -> list[dict]:
 
 def _catalog_payload(db: Session, *, with_price: bool) -> dict:
     lines = _build_catalog(db, with_price=with_price)
+    product_ids, region_ids = set(), set()
+    for line in lines:
+        for region in line["regions"]:
+            for offer in region["offers"]:
+                if offer["purchasable"]:
+                    product_ids.add(offer["product_id"])
+                    region_ids.add(region["id"])
     return {
         "lines": lines,
         "price_visible": with_price,
-        "product_count": len(_catalog_rows(db)),
-        "region_count": len(_active_regions(db)),
+        "product_count": len(product_ids),
+        "region_count": len(region_ids),
     }
 
 
@@ -1221,7 +1248,7 @@ def public_catalog(db: Session = Depends(get_db), _: None = Depends(enforce_publ
 
 @router.get("/public/catalog/{code}")
 def public_catalog_detail(code: str, db: Session = Depends(get_db), _: None = Depends(enforce_public_rate_limit)):
-    """未登录可见的产品线详情：地区与周期，不含价格与 offer。"""
+    """未登录可见的产品线详情：地区、周期与规格，不含价格。"""
     return _catalog_line(db, code, with_price=False)
 
 
@@ -1366,10 +1393,10 @@ def create_order_on_behalf(
 @router.post("/customer/orders/{order_id}/cancel", response_model=OrderOut)
 def customer_cancel_order(order_id: int, db: Session = Depends(get_db), user: User = Depends(require_roles("customer"))):
     customer = get_customer_profile(db, user)
-    order = db.scalar(select(Order).where(Order.id == order_id, Order.customer_id == customer.id))
+    order = db.scalar(select(Order).where(Order.id == order_id, Order.customer_id == customer.id).with_for_update())
     if not order:
         raise HTTPException(status_code=404, detail="订单不存在或无权访问")
-    if order.status not in {"pending_payment", "pending_confirm", "renewal"}:
+    if order.status not in {"pending_payment", "pending_confirm", "renewal", "replacement_required"}:
         raise HTTPException(status_code=409, detail="当前订单状态不允许取消")
     ensure_order_cancellable(db, order)
     try:
@@ -1511,9 +1538,11 @@ def customer_renewals(
     now = utcnow()
     expiring = db.scalars(select(CustomerLine).where(CustomerLine.customer_id == customer.id, CustomerLine.status == "active", CustomerLine.expires_at >= now, CustomerLine.expires_at <= now + timedelta(days=7))).all()
     for line in expiring:
-        marker = f"线路 {line.id} 即将到期"
-        if not db.scalar(select(Notification.id).where(Notification.user_id == user.id, Notification.category == "expiration", Notification.content.contains(marker))):
-            add_notification(db, user.id, "线路即将到期", f"{marker}，请及时查看续费选项。", "expiration")
+        marker = f"线路 {line.id} 即将到期（剩余 7 天提醒）"
+        cycle = f"{line.expires_at:%Y-%m-%d}"
+        if not db.scalar(select(Notification.id).where(Notification.user_id == user.id, Notification.category == "expiration",
+                        Notification.content.contains(marker), Notification.content.contains(cycle))):
+            add_notification(db, user.id, "线路即将到期", f"{marker}，到期日 {cycle}，请及时查看续费选项。", "expiration")
     if expiring:
         db.commit()
     # 客户侧续费记录同样是全量返回：续费几次没问题，续费几十次之后
@@ -1531,6 +1560,7 @@ def customer_renewals(
 def _create_renewal_order(db: Session, actor: User, customer: Customer, line: CustomerLine,
                           payload: RenewalIn, remark_suffix: str = "") -> Order:
     """续费建单。客户自助与销售代客共用这一份，价格口径与闸门完全一致。"""
+    db.refresh(line, with_for_update=True)
     if line.status == "deleted":
         raise HTTPException(status_code=409, detail="已删除线路不能续费")
     duplicate = db.scalar(select(Order).where(
@@ -1546,8 +1576,48 @@ def _create_renewal_order(db: Session, actor: User, customer: Customer, line: Cu
                             payment_method=payload.payment_method,
                             remark=f"线路 {line.id} 续费{remark_suffix}")
     # 续费放行已停用地区，理由见 build_order 里 allow_inactive_region 的注释
-    return build_order(db, actor, customer, order_payload, "renewal", line.id,
-                       allow_inactive_region=True)
+    asset, mode = original_resource(db, line)
+    if mode == "unknown":
+        raise HTTPException(409, "原 IP 归属不明，请先核对线路台账")
+    order = build_order(db, actor, customer, order_payload, "renewal", line.id, allow_inactive_region=True)
+    if asset:
+        order.renewal_asset_id = asset.id
+    if mode == "replace":
+        order.status = "replacement_required"
+    return order
+
+
+@router.post("/customer/orders/{order_id}/confirm-replacement", response_model=OrderOut)
+def confirm_replacement(order_id: int, db: Session = Depends(get_db), user: User = Depends(require_roles("customer"))):
+    from app.services.order_service import active_payment_order
+    customer = get_customer_profile(db, user)
+    order = db.scalar(select(Order).where(Order.id == order_id, Order.customer_id == customer.id).with_for_update())
+    if not order:
+        raise HTTPException(404, "订单不存在")
+    if (order.order_type != "renewal" or order.payment_status != "unpaid" or active_payment_order(db, order.id)
+            or order.status not in {"replacement_required", "pending_payment", "renewal"}):
+        raise HTTPException(409, "订单状态已变化，请重新核对")
+    line = db.scalar(select(CustomerLine).where(CustomerLine.id == order.renewal_line_id,
+        CustomerLine.customer_id == customer.id).with_for_update())
+    if not line or line.status == "deleted" or original_resource(db, line)[1] != "replace":
+        raise HTTPException(409, "线路可用性已变化，请重新核对")
+    order.replacement_confirmed_at = utcnow()
+    order.status = initial_order_status(order.payment_method, "renewal")
+    write_audit(db, user, "confirm_replacement", "order", order.id, f"客户确认更换原线路 {line.id} 的 IP")
+    db.commit()
+    return order
+
+
+@router.post("/admin/orders/{order_id}/verify-renewal", response_model=OrderOut)
+def verify_renewal(order_id: int, db: Session = Depends(get_db), user: User = Depends(require_roles("super_admin", "admin"))):
+    order = db.get(Order, order_id)
+    if not order or order.order_type != "renewal":
+        raise HTTPException(404, "续费订单不存在")
+    if order.status not in {"renewal_pending", "renewal_exception"}:
+        raise HTTPException(409, "订单当前无需查单")
+    process_renewal(db, order.id, verify_only=True, actor=user)
+    db.refresh(order)
+    return order
 
 
 @router.post("/customer/lines/{line_id}/renew", response_model=OrderOut)
@@ -1566,6 +1636,16 @@ def customer_renew_line(line_id: int, payload: RenewalIn, db: Session = Depends(
         raise
 
 
+def _upgrade_period(db: Session, line: CustomerLine) -> int:
+    if not line.order_id:
+        raise HTTPException(status_code=409, detail="线路缺少原购买订单，请核对购买周期后再升级")
+    source = db.get(Order, line.order_id)
+    if (not source or source.order_type != "purchase" or source.customer_id != line.customer_id
+            or source.status in {"cancelled", "refunded"} or not source.billing_days):
+        raise HTTPException(status_code=409, detail="原购买订单异常，请核对购买周期后再升级")
+    return source.billing_days
+
+
 def _line_upgrade_options_payload(db: Session, line: CustomerLine) -> dict:
     """一条线路能升级到哪些产品线，以及各自要补多少差价。
 
@@ -1581,7 +1661,8 @@ def _line_upgrade_options_payload(db: Session, line: CustomerLine) -> dict:
             "options": [],
             "reason": "线路当前产品没有资源分类，无法计算升级差价；请先在商品管理里归类",
         }
-    current_unit, _ = calculate_order_price(db, current, 1, current.billing_days)
+    period = _upgrade_period(db, line)
+    current_unit, _ = calculate_order_price(db, current, 1, period)
     candidates = db.scalars(select(Product).where(
         Product.region_id == current.region_id,
         Product.billing_days == current.billing_days,
@@ -1596,21 +1677,21 @@ def _line_upgrade_options_payload(db: Session, line: CustomerLine) -> dict:
         # 否则前端展示的差价会和实际建单金额对不上。
         if item.resource_category in seen:
             continue
+        seen.add(item.resource_category)
         try:
-            unit, _ = calculate_order_price(db, item, 1, current.billing_days)
+            unit, _ = calculate_order_price(db, item, 1, period)
         except HTTPException:
             continue
-        diff = round(float(unit) - float(current_unit), 2)
+        diff = Decimal(str(unit)) - Decimal(str(current_unit))
         if diff <= 0:
             continue
-        seen.add(item.resource_category)
         options.append({
             "category": item.resource_category,
             "label": RESOURCE_CATEGORY_CODES.get(item.resource_category, item.resource_category),
             "product_id": item.id,
             "product_name": item.name,
             "unit_price": float(unit),
-            "diff": diff,
+            "diff": float(diff),
         })
     # 便宜的档位排前面：客户先看到"视频专线 补 ¥35"，不是直接看到直播的 ¥1040。
     options.sort(key=lambda item: item["diff"])
@@ -1619,7 +1700,7 @@ def _line_upgrade_options_payload(db: Session, line: CustomerLine) -> dict:
             "category": current.resource_category,
             "label": RESOURCE_CATEGORY_CODES.get(current.resource_category, current.resource_category),
             "product_name": current.name, "unit_price": float(current_unit),
-            "billing_days": current.billing_days, "expires_at": line.expires_at,
+            "billing_days": period, "expires_at": line.expires_at,
         },
         "options": options,
     }
@@ -1637,7 +1718,7 @@ def _create_upgrade_order(db: Session, actor: User, customer: Customer, line: Cu
     """
     if line.status == "deleted":
         raise HTTPException(status_code=409, detail="线路已删除，不能升级")
-    if line.status == "expired":
+    if line.status == "expired" or line.expires_at <= utcnow():
         # 升级不动到期时间，过期线路升级会变成「状态使用中、到期日已过」的矛盾数据。
         raise HTTPException(status_code=409, detail="线路已过期，请先续费再升级")
     if customer.is_deleted or not customer.user_id:
@@ -1659,15 +1740,17 @@ def _create_upgrade_order(db: Session, actor: User, customer: Customer, line: Cu
     if target is None:
         raise HTTPException(status_code=409, detail="该国家与周期下没有目标产品线，请先上架对应 SKU")
 
-    current_unit, _ = calculate_order_price(db, current, 1, current.billing_days)
-    target_unit, _ = calculate_order_price(db, target, 1, current.billing_days)
-    diff = round(float(target_unit) - float(current_unit), 2)
+    period = _upgrade_period(db, line)
+    current_unit, _ = calculate_order_price(db, current, 1, period)
+    target_unit, _ = calculate_order_price(db, target, 1, period)
+    diff = Decimal(str(target_unit)) - Decimal(str(current_unit))
     if diff <= 0:
         raise HTTPException(status_code=409, detail="只能升级到单价更高的产品线")
 
     existing = db.scalar(select(Order).where(Order.idempotency_key == payload.idempotency_key))
     if existing is not None:
-        if existing.renewal_line_id != line.id:
+        if (existing.renewal_line_id != line.id or existing.order_type != "upgrade"
+                or existing.product_id != target.id or existing.payment_method != payload.payment_method):
             raise HTTPException(status_code=409, detail="请求重复但线路不一致，请刷新后重试")
         return existing
 
@@ -1675,7 +1758,7 @@ def _create_upgrade_order(db: Session, actor: User, customer: Customer, line: Cu
     pending = db.scalar(select(Order).where(
         Order.renewal_line_id == line.id,
         Order.order_type == "upgrade",
-        Order.status.in_({"pending_confirm", "pending_payment"}),
+        Order.status.in_({"pending_confirm", "pending_payment", "pending_transit"}),
     ))
     if pending is not None:
         raise HTTPException(
@@ -1689,7 +1772,7 @@ def _create_upgrade_order(db: Session, actor: User, customer: Customer, line: Cu
         # 记住升级前的产品：退款要按它把线路切回去，否则钱退了升级还留着。
         previous_product_id=current.id,
         idempotency_key=payload.idempotency_key,
-        amount=diff, quantity=1, billing_days=current.billing_days,
+        amount=diff, quantity=1, billing_days=period,
         unit_price=diff, total_amount=diff,
         region_id=current.region_id,
         region_name=(db.get(Region, current.region_id).name if current.region_id else ""),
@@ -1705,7 +1788,7 @@ def _create_upgrade_order(db: Session, actor: User, customer: Customer, line: Cu
     db.flush()
     write_audit(db, actor, "upgrade_line", "customer_line", line.id,
                 f"线路={line.id}; 从={current.resource_category}; 到={payload.target_category}; "
-                f"差价={diff}; 周期={current.billing_days}天; 订单={order.order_no}; 来源={created_via}")
+                f"差价={diff}; 周期={period}天; 订单={order.order_no}; 来源={created_via}")
     return order
 
 
@@ -1900,6 +1983,15 @@ def sales_lines(
         "status_counts": {status_: int(count) for status_, count in counts},
         "color_counts": {color: int(count) for color, count in color_rows},
     }
+
+
+@router.get("/sales/lines/{line_id}", response_model=CustomerLineOut)
+def sales_line_detail(line_id: int, db: Session = Depends(get_db), user: User = Depends(require_roles("sales"))):
+    line = db.scalar(select(CustomerLine).where(CustomerLine.id == line_id,
+                                               CustomerLine.customer_id.in_(scoped_customer_ids(db, user))))
+    if not line:
+        raise HTTPException(404, "线路不存在或无权访问")
+    return customer_line_payload(db, line)
 
 
 @router.get("/sales/renewals")
@@ -2111,7 +2203,9 @@ def admin_orders(
         base = base.where(Order.customer_id == customer_id)
     status_counts = counts_by(db, base, "status")
     query = base
-    if status:
+    if status == "credit_approved":
+        query = query.where(Order.payment_status == "credit_approved")
+    elif status:
         query = query.where(Order.status == status)
     if keyword and keyword.strip():
         query = query.where(Order.order_no.ilike(like_pattern(keyword.strip()), escape="\\"))
@@ -2290,7 +2384,9 @@ def admin_order_center_orders(
     现在改成服务端分页；不传 ``page`` 时保持旧的数组返回（有调用方按数组解析）。
     """
     query = select(Order, Customer.name).join(Customer, Customer.id == Order.customer_id)
-    if status:
+    if status == "credit_approved":
+        query = query.where(Order.payment_status == "credit_approved")
+    elif status:
         query = query.where(Order.status == status)
     if keyword and keyword.strip():
         like = f"%{keyword.strip()}%"
@@ -2479,6 +2575,8 @@ def admin_resume_line(line_id: int, payload: LineResumeIn | None = None, db: Ses
         raise HTTPException(status_code=409, detail="已删除的线路不能恢复")
     if line.status != "disabled":
         raise HTTPException(status_code=409, detail=f"线路当前状态为 {line.status}，无需恢复")
+    if line.order_id and db.scalar(select(Order.id).where(Order.id == line.order_id, Order.status == "refunded")):
+        raise HTTPException(status_code=409, detail="原购买订单已退款，不能恢复旧线路")
     if line.expires_at <= utcnow():
         # 已过期就不该借"恢复"的名义白用：先续费，再自动回到 active。
         raise HTTPException(status_code=409, detail="线路已到期，请先续费；续费成功后会自动恢复使用")
@@ -2555,7 +2653,7 @@ def admin_upgrade_line(line_id: int, payload: LineUpgradeIn, db: Session = Depen
 
 @router.post("/admin/orders/{order_id}/confirm", response_model=OrderOut)
 def admin_confirm_order(order_id: int, background_tasks: BackgroundTasks, db: Session = Depends(get_db), user: User = Depends(require_roles("super_admin", "admin"))):
-    order = db.get(Order, order_id)
+    order = db.scalar(select(Order).where(Order.id == order_id).with_for_update())
     if not order:
         raise HTTPException(status_code=404, detail="订单不存在")
     if order.source_type == "resource_pool":
@@ -2564,14 +2662,14 @@ def admin_confirm_order(order_id: int, background_tasks: BackgroundTasks, db: Se
         # 升级单用「确认收款」推进：确认即切产品线，到期时间不变。
         if order.status not in {"pending_confirm", "pending_payment", "paid"}:
             raise HTTPException(status_code=409, detail="订单状态不允许确认升级")
-        # 余额/在线支付的升级单是 pending_payment，钱没到不能切线路；
-        # contact_manager 走「先确认后到账」的老流程，这里会放行。
         ensure_payment_settled(order)
-        line = settle_upgrade(db, order, "manually_confirmed")
+        line = settle_upgrade(db, order, order.payment_status)
         write_audit(db, user, "confirm_upgrade", "order", order.id,
                     f"升级确认；线路={line.id}; 差价={order.total_amount}")
         db.commit()
         db.refresh(order)
+        if order.status == "pending_transit":
+            background_tasks.add_task(run_upgrade_transit_in_background, order.id)
         return order
     if order.order_type != "purchase":
         raise HTTPException(status_code=409, detail="仅普通购买订单可以确认交付")
@@ -2594,9 +2692,7 @@ def admin_confirm_order(order_id: int, background_tasks: BackgroundTasks, db: Se
         notify_order_parties(db, customer, order, "订单已确认", f"订单 {order.order_no} 已确认，等待线路交付。", "order")
         db.commit()
         db.refresh(order)
-        # 确认收款后尝试自动采购；开关没开或产品不支持时静默跳过
-        if order.order_type == "purchase":
-            background_tasks.add_task(run_auto_procure_in_background, order.id)
+        # 实际收款和赊账审批各自已排队，人工确认只进入手工交付，不再重复排队。
         return order
     except Exception:
         db.rollback()
@@ -2627,14 +2723,14 @@ def retry_order_procurement(
             status_code=409,
             detail="订单在等待配置中转，重试采购不会推进；请改用「重试配置中转」",
         )
-    if order.payment_status != "paid":
-        raise HTTPException(status_code=409, detail="订单还没收款，不能开通")
-    done = db.scalar(select(Procurement).where(
-        Procurement.order_id == order.id, Procurement.status == "succeeded",
-    ))
-    if done is not None:
+    ensure_payment_settled(order)
+    done = db.scalar(select(Procurement).where(Procurement.order_id == order.id))
+    if done and order.delivered_quantity == order.quantity and order.status == "delivered":
         return {"status": "already_delivered", "procurement_id": done.id, "line_id": done.line_id}
-    background_tasks.add_task(run_auto_procure_in_background, order.id)
+    if (order.status not in {"paid", "pending_delivery"} or order.delivered_quantity
+            or (done and (done.status != "failed" or done.external_order_no))):
+        raise HTTPException(status_code=409, detail="已有采购或部分交付，请核对原采购并补配中转或人工交付")
+    background_tasks.add_task(run_auto_procure_in_background, order.id, "admin")
     write_audit(db, user, "retry_procurement", "order", order.id, "人工触发自动开通")
     db.commit()
     return {"status": "queued"}
@@ -2679,7 +2775,7 @@ def _resolve_delivery_node(db: Session, payload: DeliverOrderIn, region_id: int)
 
 @router.post("/admin/orders/{order_id}/deliver", response_model=CustomerLineOut)
 def admin_deliver_order(order_id: int, payload: DeliverOrderIn, db: Session = Depends(get_db), user: User = Depends(require_roles("super_admin", "admin"))):
-    order = db.get(Order, order_id)
+    order = db.scalar(select(Order).where(Order.id == order_id).with_for_update())
     if not order:
         raise HTTPException(status_code=404, detail="订单不存在")
     if order.source_type == "resource_pool":
@@ -2688,6 +2784,9 @@ def admin_deliver_order(order_id: int, payload: DeliverOrderIn, db: Session = De
         raise HTTPException(status_code=409, detail="续费订单不能创建新线路")
     if order.status not in {"pending_delivery", "partially_delivered"}:
         raise HTTPException(status_code=409, detail="订单状态不允许交付")
+    if db.scalar(select(Procurement.id).where(Procurement.order_id == order.id,
+                                             Procurement.status.in_(("pending", "awaiting_transit")))):
+        raise HTTPException(status_code=409, detail="已有采购或中转正在处理，请先核对原资源")
     ensure_payment_settled(order)
     customer = db.scalar(select(Customer).where(Customer.id == order.customer_id, Customer.is_deleted.is_(False)))
     product = db.scalar(select(Product).where(Product.id == order.product_id, Product.is_active.is_(True)))
@@ -2765,6 +2864,7 @@ def admin_complete_renewal(
         return order
     if order.status not in {"renewal", "pending_payment"}:
         raise HTTPException(status_code=409, detail="当前续费订单状态不允许完成")
+    ensure_payment_settled(order)
     try:
         claimed = db.execute(
             update(Order)
@@ -2784,7 +2884,9 @@ def admin_complete_renewal(
             raise HTTPException(status_code=409, detail="续费订单正在处理或状态已变化")
         db.expire(order)
         db.refresh(order)
-        line = settle_renewal(db, order, "manually_confirmed")
+        if original_resource(db, line)[1] != "manual":
+            raise HTTPException(409, "需核对供应商续费结果，不能直接完成")
+        line = settle_renewal(db, order, order.payment_status)
         write_audit(db, user, "complete_renewal", "order", order.id,
                     f"线路={line.id}; 延长天数={order.billing_days}; 收款口径=人工确认")
         db.commit()
@@ -2797,7 +2899,7 @@ def admin_complete_renewal(
 
 @router.post("/admin/orders/{order_id}/cancel", response_model=OrderOut)
 def admin_cancel_order(order_id: int, db: Session = Depends(get_db), user: User = Depends(require_roles("super_admin", "admin"))):
-    order = db.get(Order, order_id)
+    order = db.scalar(select(Order).where(Order.id == order_id).with_for_update())
     if not order:
         raise HTTPException(status_code=404, detail="订单不存在")
     if order.status == "pending_transit":

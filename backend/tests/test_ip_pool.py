@@ -9,15 +9,18 @@
 from __future__ import annotations
 
 import json
-from datetime import datetime
+from datetime import datetime, timedelta
 from decimal import Decimal
 
 import pytest
+from fastapi import HTTPException
 from sqlalchemy import create_engine, select
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 
+from app.api.ip_pool_routes import AssignIn, assign_asset, release_asset
 from app.models import (
+    AuditLog, CustomerLine,
     Customer, IpAsset, IpForward, Order, Product, Region, SystemLog, TransitVps, User,
 )
 from app.models.base import Base, utcnow
@@ -266,6 +269,69 @@ def test_batch_forward_continues_after_single_failure(db, monkeypatch):
     assert calls == ["1.2.3.4", "2.3.4.5"]
     assert result["succeeded"] == 1 and result["failed"] == 1
     assert [item["ok"] for item in result["results"]] == [False, True]
+
+
+@pytest.mark.parametrize("expired", [False, True])
+def test_refund_hold_requires_current_confirmation_and_audits_release(db, expired):
+    """到期和退款都不能跳过核实；旧页面的二次确认也不能释放新归属。"""
+    order, customer = _order(db)
+    admin = User(username="reviewer", password_hash="x", role="admin", display_name="核实人")
+    now = utcnow()
+    line = CustomerLine(order_id=order.id, customer_id=customer.id, product_id=order.product_id,
+                        node_id=1, started_at=now, expires_at=now + timedelta(days=30))
+    db.add_all([admin, line])
+    db.flush()
+    asset = IpAsset(ip="192.0.2.21", order_id=order.id, line_id=line.id, customer_id=customer.id,
+                    status="refund_hold", expires_at=now + timedelta(days=-1 if expired else 1))
+    db.add_all([asset, IpAsset(ip="192.0.2.22", status="release_check")])
+    db.commit()
+    summary = ip_pool_service.assets_summary(db)
+    assert summary["refund_hold"] == summary["release_check"] == 1
+    view = list_assets(db, status="refund_hold")["items"]
+    assert len(view) == 1 and view[0]["order_id"] == order.id and view[0]["line_id"] == line.id
+    assert not ip_pool_service.release_for_line(db, line.id)
+    with pytest.raises(HTTPException) as active:
+        release_asset(asset.id, db, admin, True)
+    assert active.value.status_code == 409
+    line.status = "disabled"
+    db.commit()
+    with pytest.raises(HTTPException) as blocked:
+        assign_asset(asset.id, AssignIn(customer_id=customer.id), db, admin)
+    assert blocked.value.status_code == 409
+    for confirmed, version in [(False, asset.updated_at), (True, asset.updated_at - timedelta(seconds=1))]:
+        with pytest.raises(HTTPException) as conflict:
+            release_asset(asset.id, db, admin, confirmed, version)
+        assert conflict.value.status_code == 409 and asset.status == "refund_hold"
+    result = release_asset(asset.id, db, admin, True, view[0]["updated_at"])
+    assert result["status"] == ("disabled" if expired else "idle")
+    assert asset.last_line_id == line.id and asset.customer_id is asset.line_id is asset.order_id is None
+    audit = db.scalars(select(AuditLog).where(AuditLog.action == "ip_asset_release")).one()
+    assert audit.actor_id == admin.id and audit.resource_id == str(asset.id)
+    assert f"订单={order.id}" in audit.detail and f"线路={line.id}" in audit.detail and "refund_hold" in audit.detail
+    if not expired:
+        assign_asset(asset.id, AssignIn(customer_id=customer.id), db, admin)
+        with pytest.raises(HTTPException):
+            release_asset(asset.id, db, admin, True)
+        assert asset.customer_id == customer.id and asset.status == "in_use"
+
+
+@pytest.mark.parametrize("status", ["refund_hold", "release_check", "disabled", "expired"])
+def test_batch_and_retry_block_unavailable_asset_before_panel_call(db, monkeypatch, status):
+    """旧转发记录重试曾绕过批量入口，不能再触发面板操作。"""
+    vps = _vps(db)
+    asset = IpAsset(ip="192.0.2.31", status="idle" if status == "expired" else status,
+                    expires_at=utcnow() if status == "expired" else None)
+    db.add(asset)
+    db.flush()
+    old = IpForward(asset_id=asset.id, transit_vps_id=vps.id, status="failed")
+    db.add(old)
+    db.commit()
+    monkeypatch.setattr(ip_forward_service, "XuiClient", lambda *a, **kw: pytest.fail("不应访问面板"))
+    result = ip_forward_service.batch_forward(db, asset_ids=[asset.id], vps_id=vps.id)
+    assert result["failed"] == 1 and not result["results"][0]["ok"]
+    with pytest.raises(ValueError):
+        ip_forward_service.retry_forward(db, forward_id=old.id)
+    assert db.scalars(select(IpForward)).all() == [old]
 
 
 def test_assign_and_release(db):

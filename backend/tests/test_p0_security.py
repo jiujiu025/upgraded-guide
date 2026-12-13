@@ -124,7 +124,7 @@ def test_delivery_state_region_and_duplicate_guards(api):
     customer = api.customers["a"]
     product = api.products["hk"]
     node = api.nodes["hk"]
-    order = Order(order_no="ORD-DELIVER-1", customer_id=customer.id, product_id=product.id, amount=product.price, status="pending_delivery")
+    order = Order(order_no="ORD-DELIVER-1", customer_id=customer.id, product_id=product.id, amount=product.price, status="pending_delivery", payment_status="paid")
     api.db.add(order)
     api.db.commit()
     payload = {"customer_id": customer.id, "node_id": node.id, "product_id": product.id, "expires_at": (utcnow() + timedelta(days=30)).isoformat()}
@@ -137,7 +137,7 @@ def test_delivery_state_region_and_duplicate_guards(api):
     api.db.commit()
     assert api.post(f"/api/orders/{bad_order.id}/deliver", json=payload, headers=auth(admin_token)).status_code == 409
 
-    mismatch = Order(order_no="ORD-DELIVER-3", customer_id=customer.id, product_id=product.id, amount=product.price, status="pending_delivery")
+    mismatch = Order(order_no="ORD-DELIVER-3", customer_id=customer.id, product_id=product.id, amount=product.price, status="pending_delivery", payment_status="paid")
     api.db.add(mismatch)
     api.db.commit()
     mismatch_payload = {**payload, "node_id": api.nodes["jp"].id}
@@ -149,7 +149,7 @@ def test_unbound_customer_delivery_and_login_lock_unlock(api):
     unbound = api.customers["unbound"]
     product = api.products["hk"]
     node = api.nodes["hk"]
-    order = Order(order_no="ORD-UNBOUND", customer_id=unbound.id, product_id=product.id, amount=product.price, status="pending_delivery")
+    order = Order(order_no="ORD-UNBOUND", customer_id=unbound.id, product_id=product.id, amount=product.price, status="pending_delivery", payment_status="paid")
     api.db.add(order)
     api.db.commit()
     payload = {"customer_id": unbound.id, "node_id": node.id, "product_id": product.id, "expires_at": (utcnow() + timedelta(days=30)).isoformat()}
@@ -229,6 +229,10 @@ def test_sales_workbench_isolation(api):
     expiring = api.get("/api/sales/expiring-lines?days=60", headers=auth(sales_token))
     assert expiring.status_code == 200
     assert len(expiring.json()) == 1
+    visible = expiring.json()[0]["id"]
+    hidden = api.db.scalar(select(CustomerLine.id).where(CustomerLine.customer_id == api.customers["b"].id))
+    assert api.get(f"/api/sales/lines/{visible}", headers=auth(sales_token)).json()["id"] == visible
+    assert api.get(f"/api/sales/lines/{hidden}", headers=auth(sales_token)).status_code == 404
 
 
 def test_sales_cannot_confirm_order_through_legacy_route(api):
@@ -239,6 +243,12 @@ def test_sales_cannot_confirm_order_through_legacy_route(api):
     assert api.post(f"/api/orders/{created.json()['id']}/confirm", headers=auth(sales_token)).status_code == 403
 
 
+def _receive(api, order_id, admin_token):
+    result = api.post(f"/api/admin/finance/orders/{order_id}/offline-payment", headers=auth(admin_token),
+                      json={"confirmed_received": True, "external_reference": f"TEST-{order_id}", "remark": "测试到账"})
+    assert result.status_code == 200, result.text
+
+
 def test_admin_delivery_becomes_visible_and_notifies_only_parties(api):
     customer_token = token(api, "customer_a", "Customer_123456")
     admin_token = token(api, "admin", "Admin_123456")
@@ -246,6 +256,7 @@ def test_admin_delivery_becomes_visible_and_notifies_only_parties(api):
     created = api.post("/api/customer/orders", json={"product_id": product.id, "quantity": 1, "billing_days": 30}, headers=auth(customer_token))
     assert created.status_code == 200
     order_id = created.json()["id"]
+    _receive(api, order_id, admin_token)
     assert api.post(f"/api/admin/orders/{order_id}/confirm", headers=auth(admin_token)).status_code == 200
     delivery = api.post(f"/api/admin/orders/{order_id}/deliver", json={"node_id": api.nodes["hk"].id, "expires_at": (utcnow() + timedelta(days=30)).isoformat()}, headers=auth(admin_token))
     assert delivery.status_code == 200
@@ -297,7 +308,7 @@ def test_delivery_rejects_disabled_product(api):
         customer_id=api.customers["a"].id,
         product_id=product.id,
         amount=product.price,
-        status="pending_delivery",
+        status="pending_delivery", payment_status="paid",
         region_id=product.region_id,
     )
     api.db.add(order)
@@ -398,6 +409,7 @@ def test_admin_delivery_becomes_visible_to_customer(api):
     admin_token = token(api, "admin", "Admin_123456")
     customer_token = token(api, "customer_a", "Customer_123456")
     created = api.post("/api/customer/orders", json={"product_id": api.products["hk"].id, "region_id": api.products["hk"].region_id, "billing_days": 30}, headers=auth(customer_token)).json()
+    _receive(api, created["id"], admin_token)
     assert api.post(f"/api/admin/orders/{created['id']}/confirm", headers=auth(admin_token)).status_code == 200
     payload = {"node_id": api.nodes["hk"].id, "expires_at": (utcnow() + timedelta(days=30)).isoformat()}
     delivered = api.post(f"/api/admin/orders/{created['id']}/deliver", json=payload, headers=auth(admin_token))
@@ -499,6 +511,8 @@ def test_complete_renewal_extends_once_and_requires_manual_confirmation(api):
     endpoint = f"/api/admin/orders/{renewal['id']}/complete-renewal"
     assert api.post(endpoint, json={"manually_confirmed": True}, headers=auth(customer_token)).status_code == 403
     assert api.post(endpoint, json={"manually_confirmed": False}, headers=auth(admin_token)).status_code == 409
+    assert api.post(endpoint, json={"manually_confirmed": True}, headers=auth(admin_token)).status_code == 409
+    _receive(api, renewal["id"], admin_token)
     completed = api.post(endpoint, json={"manually_confirmed": True}, headers=auth(admin_token))
     assert completed.status_code == 200, completed.text
     assert completed.json()["status"] == "completed"
@@ -519,6 +533,7 @@ def test_expired_line_renewal_starts_from_current_time(api):
     api.db.commit()
     renewal = api.post(f"/api/customer/lines/{line.id}/renew", json={"billing_days": 30}, headers=auth(customer_token)).json()
     before = utcnow()
+    _receive(api, renewal["id"], admin_token)
     response = api.post(f"/api/admin/orders/{renewal['id']}/complete-renewal", json={"manually_confirmed": True}, headers=auth(admin_token))
     after = utcnow()
     assert response.status_code == 200
@@ -554,6 +569,7 @@ def test_multi_quantity_order_partial_and_full_delivery(api):
         json={"product_id": api.products["hk"].id, "quantity": 2, "billing_days": 30},
         headers=auth(customer_token),
     ).json()
+    _receive(api, created["id"], admin_token)
     assert api.post(f"/api/admin/orders/{created['id']}/confirm", headers=auth(admin_token)).status_code == 200
     payload = {"node_id": api.nodes["hk"].id, "expires_at": (utcnow() + timedelta(days=30)).isoformat()}
     assert api.post(f"/api/admin/orders/{created['id']}/deliver", json=payload, headers=auth(admin_token)).status_code == 200

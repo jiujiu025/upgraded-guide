@@ -223,7 +223,9 @@ def test_failed_procurement_can_be_retried(db, monkeypatch):
 
     good = FakeAdapter()
     monkeypatch.setattr(procurement_service, "build_readonly_adapter", lambda *a, **k: good)
-    second = procurement_service.auto_procure_order(session, order)
+    assert procurement_service.auto_procure_order(session, order).status == "failed"
+    assert good.calls == 0
+    second = procurement_service.auto_procure_order(session, order, trigger="admin")
 
     assert second.id == first.id
     assert second.status == "succeeded"

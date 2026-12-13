@@ -10,7 +10,7 @@ from sqlalchemy.orm import Session, aliased
 from app.api.deps import require_roles
 from app.db import get_db
 from app.models import (
-    AuditLog, Customer, CustomerLine, Order, PaymentOrder, PaymentRefund,
+    AuditLog, Customer, CustomerLine, Order, PaymentOrder,
     Product, Region, User, WalletAccount, WalletTransaction, Node,
 )
 from app.core.security import hash_password
@@ -18,6 +18,7 @@ from app.services.session_service import revoke_user_sessions
 from app.services.audit_service import write_audit
 from app.services.customer_email import ensure_unique_customer_email
 from app.services.wallet_service import ensure_wallet
+from app.services.refund_service import RefundEvent as PaymentRefund
 
 
 router = APIRouter(prefix="/admin/customers", tags=["管理员客户管理"])
@@ -66,12 +67,31 @@ class CustomerUpdateIn(BaseModel):
         return normalized
 
 
-class CustomerCreateIn(BaseModel):
+class CustomerAccountIn(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    name: str = Field(min_length=1, max_length=120)
     username: str = Field(min_length=3, max_length=80)
     password: str = Field(min_length=10, max_length=128)
+
+    @field_validator("username")
+    @classmethod
+    def normalize_username(cls, value: str) -> str:
+        normalized = value.strip().lower()
+        if not re.fullmatch(r"[a-z0-9][a-z0-9_.-]{2,79}", normalized):
+            raise ValueError("用户名需为 3 至 80 位英文、数字、点、下划线或短横线")
+        return normalized
+
+    @field_validator("password")
+    @classmethod
+    def validate_password(cls, value: str) -> str:
+        checks = (r"[a-z]", r"[A-Z]", r"\d", r"[^A-Za-z0-9]")
+        if not all(re.search(pattern, value) for pattern in checks) or len(value.encode("utf-8")) > 72:
+            raise ValueError("密码需至少 10 位并包含大小写字母、数字和特殊字符，UTF-8 长度不超过 72 字节")
+        return value
+
+
+class CustomerCreateIn(CustomerAccountIn):
+    name: str = Field(min_length=1, max_length=120)
     email: str | None = Field(default=None, max_length=160)
     phone: str | None = Field(default=None, max_length=40)
     sales_id: int | None = Field(default=None, gt=0)
@@ -82,14 +102,6 @@ class CustomerCreateIn(BaseModel):
         normalized = value.strip()
         if not normalized:
             raise ValueError("客户姓名不能为空")
-        return normalized
-
-    @field_validator("username")
-    @classmethod
-    def normalize_username(cls, value: str) -> str:
-        normalized = value.strip().lower()
-        if not re.fullmatch(r"[a-z0-9][a-z0-9_.-]{2,79}", normalized):
-            raise ValueError("用户名需为 3 至 80 位英文、数字、点、下划线或短横线")
         return normalized
 
     @field_validator("email")
@@ -106,14 +118,6 @@ class CustomerCreateIn(BaseModel):
     @classmethod
     def normalize_phone(cls, value: str | None) -> str | None:
         return value.strip() or None if value is not None else None
-
-    @field_validator("password")
-    @classmethod
-    def validate_password(cls, value: str) -> str:
-        checks = (r"[a-z]", r"[A-Z]", r"\d", r"[^A-Za-z0-9]")
-        if not all(re.search(pattern, value) for pattern in checks) or len(value.encode("utf-8")) > 72:
-            raise ValueError("密码需至少 10 位并包含大小写字母、数字和特殊字符，UTF-8 长度不超过 72 字节")
-        return value
 
 
 def _customer_or_404(db: Session, customer_id: int) -> Customer:
@@ -302,6 +306,32 @@ def create_admin_customer(
     except IntegrityError as exc:
         db.rollback()
         raise HTTPException(status_code=409, detail="登录用户名已被使用") from exc
+
+
+@router.post("/{customer_id}/account", status_code=201)
+def create_existing_customer_account(customer_id: int, payload: CustomerAccountIn,
+                                     db: Session = Depends(get_db), actor: User = Depends(require_roles("super_admin", "admin"))):
+    customer = db.scalar(select(Customer).where(Customer.id == customer_id, Customer.is_deleted.is_(False))
+                         .with_for_update().execution_options(populate_existing=True))
+    if not customer:
+        raise HTTPException(status_code=404, detail="客户不存在")
+    if customer.user_id:
+        raise HTTPException(status_code=409, detail="该客户已有登录账号")
+    if customer.balance:
+        raise HTTPException(status_code=409, detail="旧档案存在余额，请先由财务核账")
+    account = User(username=payload.username, password_hash=hash_password(payload.password), role="customer",
+                   display_name=customer.name, phone=customer.phone, is_active=True, must_change_password=False)
+    try:
+        db.add(account)
+        db.flush()
+        customer.user_id = account.id
+        ensure_wallet(db, account.id)
+        write_audit(db, actor, "create_customer_account", "customer", customer.id, f"原档案补建账号；账号编号={account.id}")
+        db.commit()
+        return {"id": customer.id, "user_id": account.id, "username": account.username}
+    except IntegrityError as exc:
+        db.rollback()
+        raise HTTPException(status_code=409, detail="登录用户名已被使用或档案已关联账号") from exc
 
 
 @router.get("/{customer_id}")

@@ -65,6 +65,9 @@ import {
   disableSalesInviteCode,
   getSalesExpiringLines,
   getSalesLines,
+  getSalesLine,
+  getSalesHealthImpacts,
+  confirmReplacement,
   getSalesOrder,
   getSalesOrders,
   getSalesRenewals,
@@ -83,7 +86,7 @@ import {
 import { passwordPathForPortal, portalForRole, session } from "../api/session";
 import { getAdminNavigation } from "../navigation/adminNavigation";
 import { logout as endSession } from "../api";
-import { loadHealthFixture } from "../mocks/health";
+import OrderSettlement from "../components/OrderSettlement.vue";
 
 const route = useRoute();
 const router = useRouter();
@@ -214,9 +217,11 @@ const renewDraft = reactive({
   billing_days: 30,
   payment_method: "contact_manager",
 });
-// 续费档位由后端按商品实际可售周期返回，避免 90 天线路只能选 30/180/360。
+// 从详情跳到续费页会重拉第一页，原线路可能在其他页。保留点选时的档位供确认，建单仍由后端复核。
+const selectedRenewLine = ref(null);
 const renewLine = computed(
-  () => lines.value.find((item) => item.id === renewDraft.lineId) || null,
+  () => lines.value.find((item) => item.id === renewDraft.lineId) ||
+    (selectedRenewLine.value?.id === renewDraft.lineId ? selectedRenewLine.value : null),
 );
 const renewPeriods = computed(() => {
   const periods = renewLine.value?.periods || [];
@@ -233,6 +238,7 @@ const walletPath = computed(() =>
   workspace.value === "sales" ? "/sales/wallet" : "/client/wallet",
 );
 const deliveryOrderId = ref(null);
+const orderBasePath = computed(() => workspace.value === "sales" ? "/sales/orders" : "/client/orders");
 const customerOrderCancellation = ref(null);
 const orderActionConfirmation = ref(null);
 const customerRenewalConfirmation = ref(null);
@@ -456,6 +462,11 @@ const statusText = {
   pending_delivery: "待交付",
   pending_transit: "待开通中转",
   partially_delivered: "部分交付",
+  partially_refunded: "未交付部分已退款",
+  credit_approved: "已赊账，待收款",
+  renewal_pending: "续费处理中",
+  renewal_exception: "续费异常，待核查",
+  replacement_required: "待客户确认换 IP",
   delivered: "已交付",
   completed: "已完成",
   renewal: "续费中",
@@ -716,10 +727,12 @@ const orderPageParams = (page, pageSize) => ({
 async function loadOrders() {
   try {
     if (workspace.value === "sales") {
-      const { data } = await getSalesOrders(
-        orderPageParams(salesOrderPage.value, salesOrderPageSize),
-      );
-      applySalesOrderPage(data);
+      const overview = page.value === "sales";
+      const { data } = await getSalesOrders(overview
+        ? orderPageParams(salesOrderPage.value, salesOrderPageSize)
+        : orderPageParams(orderPage.value, orderPageSize));
+      if (overview) applySalesOrderPage(data);
+      else applyOrderPage(data);
     } else if (workspace.value === "admin") {
       const { data } = await getAdminOrders(
         orderPageParams(orderPage.value, orderPageSize),
@@ -758,10 +771,14 @@ watch(page, () => {
   salesOrderPage.value = 1;
 });
 
+let loadSequence = 0;
 async function load() {
+  const sequence = ++loadSequence;
   loading.value = true;
   error.value = "";
   detail.value = null;
+  detailPayNotice.value = "";
+  replacementRequired.value = route.query?.replacement === '1';
   try {
     if (page.value === "security-center") {
       const [questionResponse, channelResponse] = await Promise.all([
@@ -770,21 +787,15 @@ async function load() {
       ]);
       securityQuestions.value = questionResponse.data;
       myChannels.value = channelResponse.data || [];
-    } else if (workspace.value === "client") {
-      await loadClientBase();
-      if (page.value === "order")
-        detail.value = (await getCustomerOrder(route.params.id)).data;
-      if (page.value === "line")
-        detail.value = (await getCustomerLine(route.params.id)).data;
-    } else if (workspace.value === "sales" && page.value !== "sales") {
-      // 业务页：订单/线路/续费/通知/客户管理共用客户的模板，数据换成销售接口
-      await loadSalesBase();
-      if (page.value === "order") {
-        detail.value = (await getSalesOrder(route.params.id)).data;
-      } else if (page.value === "line") {
-        const found = lines.value.find((item) => String(item.id) === String(route.params.id));
-        if (!found) throw new Error("线路不存在或无权访问");
-        detail.value = found;
+    } else if (workspace.value === "client" || (workspace.value === "sales" && page.value !== "sales")) {
+      const sales = workspace.value === "sales";
+      await (sales ? loadSalesBase() : loadClientBase());
+      if (sequence !== loadSequence) return;
+      if (page.value === "order" || page.value === "line") {
+        const fetchDetail = page.value === "order" ? (sales ? getSalesOrder : getCustomerOrder)
+          : (sales ? getSalesLine : getCustomerLine);
+        const { data } = await fetchDetail(route.params.id);
+        if (sequence === loadSequence) detail.value = data;
       }
     } else if (workspace.value === "sales") {
       const [
@@ -792,7 +803,7 @@ async function load() {
         customerResponse,
         orderResponse,
         expiringResponse,
-        healthFixture,
+        healthResponse,
         inviteResponse,
       ] = await Promise.all([
         getSalesDashboard(),
@@ -801,10 +812,7 @@ async function load() {
           orderPageParams(salesOrderPage.value, salesOrderPageSize),
         ),
         getSalesExpiringLines(),
-        loadHealthFixture({
-          role: "sales",
-          username: storedUser.value.username,
-        }),
+        getSalesHealthImpacts(),
         getSalesInviteCodes().catch(() => ({ data: [] })),
       ]);
       dashboard.value = dashboardResponse.data;
@@ -812,12 +820,7 @@ async function load() {
       applySalesOrderPage(orderResponse.data);
       expiringLines.value = expiringResponse.data;
       inviteCodes.value = inviteResponse.data;
-      healthImpacts.value = healthFixture.incidents.map((item) => ({
-        incident_id: item.id,
-        line_name: item.line,
-        reason: `演示数据 · ${item.region} ${item.product}`,
-        status: item.status,
-      }));
+      healthImpacts.value = healthResponse.data;
       loadOutreach();
     } else if (page.value === "admin-sales-users") {
       orders.value = [];
@@ -825,9 +828,9 @@ async function load() {
       applyOrderPage((await getAdminOrders(orderPageParams(orderPage.value, orderPageSize))).data);
     }
   } catch (requestError) {
-    error.value = requestError.userMessage || "数据加载失败，请稍后重试";
+    if (sequence === loadSequence) error.value = requestError.userMessage || "数据加载失败，请稍后重试";
   } finally {
-    loading.value = false;
+    if (sequence === loadSequence) loading.value = false;
   }
 }
 
@@ -982,7 +985,12 @@ async function submitAdminOrderAction() {
     busy.value = false;
   }
 }
+async function retryProcurement(order) {
+  if (busy.value || workspace.value !== "admin") return;
+  await runAction(() => retryAdminProcurement(order.id), "已提交开通请求，请核对交付进度");
+}
 const canCompleteRenewal = (order) =>
+  ["paid", "manually_confirmed", "credit_approved"].includes(order.payment_status) &&
   order.order_type === "renewal" &&
   ["renewal", "pending_payment"].includes(order.status) &&
   Boolean(order.renewal_line_id) &&
@@ -990,6 +998,12 @@ const canCompleteRenewal = (order) =>
 
 const detailPaying = ref("");
 const detailPayNotice = ref("");
+const replacementRequired = ref(false);
+async function acceptReplacement() {
+  if (workspace.value !== "client" || busy.value || !detail.value) return;
+  const ok = await runAction(() => confirmReplacement(detail.value.id), "已确认更换 IP，请核对订单后付款");
+  if (ok && route.query?.replacement) router.replace(route.path);
+}
 
 // 幂等键每次点击都换一个：同一笔订单重复点支付时后端会按订单幂等，
 // 前端不需要自己防重，但键不能复用（否则第二次点击会拿到第一次的结果）。
@@ -997,19 +1011,23 @@ function payNonce() {
   return `order-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
 }
 
-async function refreshDetailQuietly() {
-  if (!detail.value?.id) return;
-  detail.value = (await getCustomerOrder(detail.value.id)).data;
-}
+const isCurrentOrder = (id) => workspace.value === "client" && page.value === "order" && detail.value?.id === id;
 
 /** 支付成功后轮询订单：自动采购是后台任务，正常几秒内就能拿到线路。 */
 async function pollDelivery(orderId, tries = 8) {
-  const settled = ["delivered", "partially_delivered", "completed", "cancelled", "refunded"];
+  const settled = ["delivered", "completed", "cancelled", "refunded"];
   for (let index = 0; index < tries; index += 1) {
     await new Promise((resolve) => setTimeout(resolve, 2500));
+    if (!isCurrentOrder(orderId)) return;
     try {
       const { data } = await getCustomerOrder(orderId);
+      if (!isCurrentOrder(orderId)) return;
       detail.value = data;
+      if (["partially_delivered", "partially_refunded", "renewal_exception"].includes(data.status)) {
+        detailPayNotice.value = data.status === "renewal_exception" ? "已收款，续费结果待管理员核查"
+          : `已交付 ${data.delivered_quantity}/${data.quantity} 条，${data.refunded_quantity ? `已退 ${data.refunded_quantity} 条` : "其余待处理"}`;
+        return;
+      }
       if (settled.includes(data.status)) {
         detailPayNotice.value =
           data.status === "cancelled" || data.status === "refunded"
@@ -1021,20 +1039,28 @@ async function pollDelivery(orderId, tries = 8) {
       // 轮询失败不打断：后端还在开通，下一次再试
     }
   }
-  detailPayNotice.value = "支付成功，开通仍在处理中，稍后刷新本页即可";
+  if (isCurrentOrder(orderId)) detailPayNotice.value = "已收款，请稍后刷新查看处理进度";
 }
 
 async function payDetailWithBalance() {
-  if (!detail.value || detailPaying.value) return;
+  if (!detailPayable.value || detailPaying.value) return;
+  const orderId = detail.value.id;
   detailPaying.value = "balance";
   error.value = "";
   detailPayNotice.value = "";
   try {
-    await payWalletOrderWithBalance(detail.value.id, { idempotency_key: payNonce() });
-    detailPayNotice.value = "余额已扣款，正在向上游开通线路…";
-    await refreshDetailQuietly();
-    await pollDelivery(detail.value.id);
+    await payWalletOrderWithBalance(orderId, { idempotency_key: payNonce() });
+    if (!isCurrentOrder(orderId)) return;
+    // 刷新失败不代表扣款失败。立即隐藏支付入口，轮询只更新原订单。
+    detail.value.payment_status = "paid";
+    detailPayNotice.value = "已收款，正在核对开通进度…";
+    await pollDelivery(orderId);
   } catch (requestError) {
+    if (!isCurrentOrder(orderId)) return;
+    if (requestError.response?.data?.detail?.code === "replacement_required") {
+      replacementRequired.value = true;
+      return;
+    }
     error.value = requestError.userMessage || "余额支付失败，请检查余额后重试";
   } finally {
     detailPaying.value = "";
@@ -1043,8 +1069,8 @@ async function payDetailWithBalance() {
 
 const detailPayable = computed(
   () =>
-    workspace.value !== "admin" &&
-    Boolean(detail.value) &&
+    workspace.value === "client" && !replacementRequired.value &&
+    detail.value?.payment_status === "unpaid" &&
     ["pending_payment", "renewal"].includes(detail.value.status),
 );
 
@@ -1117,6 +1143,7 @@ function onNoteKeydown(event, line) {
   }
 }
 function beginRenew(line) {
+  selectedRenewLine.value = line;
   renewDraft.lineId = line.id;
   const periods = line.periods?.length ? line.periods : [];
   renewDraft.billing_days = periods.length
@@ -1171,7 +1198,7 @@ async function onUpgraded(target) {
     error.value =
       refreshError.userMessage || "升级单已创建，但线路列表刷新失败，请手动刷新";
   }
-  if (target?.needsPayment) {
+  if (target?.needsPayment && workspace.value === "client") {
     showSuccess(
       `升级单已创建，补差价 ${money(target.diff)}，正在前往账户余额完成支付`,
     );
@@ -1179,11 +1206,11 @@ async function onUpgraded(target) {
     return;
   }
   showSuccess(
-    `升级单已创建：${target?.label || "目标产品线"}，补差价 ${money(target?.diff)}；付清后线路切换，到期日与当前线路一致`,
+    `升级单已创建：${target?.label || "目标产品线"}，补差价 ${money(target?.diff)}；配置完成后切换线路，到期日不变`,
   );
 }
 async function submitRenew() {
-  const line = lines.value.find((item) => item.id === renewDraft.lineId);
+  const line = renewLine.value;
   if (!line || busy.value) return;
   error.value = "";
   customerRenewalConfirmation.value = {
@@ -1201,22 +1228,29 @@ async function confirmCustomerRenewal() {
   // 也不能替客户用余额/在线付款，只能落到「联系经理确认」。
   const forSales = workspace.value === "sales";
   const needsPayment = !forSales && pending.payment_method !== "contact_manager";
+  let created;
   const succeeded = await runAction(
-    () =>
-      (forSales ? renewSalesLine : renewCustomerLine)(pending.line.id, {
+    async () => {
+      const result = await (forSales ? renewSalesLine : renewCustomerLine)(pending.line.id, {
         billing_days: pending.billing_days,
         payment_method: pending.payment_method,
-      }),
+      });
+      created = result.data;
+    },
     forSales
-      ? "续费订单已创建（代客），等待管理员确认完成"
+      ? "代客续费订单已创建，待客户付款或管理员处理"
       : needsPayment
         ? "续费订单已创建，正在前往账户余额完成支付"
-        : "续费订单已创建，等待管理员确认完成",
+        : "续费订单已创建，待收款或审批赊账",
   );
   if (succeeded) {
     customerRenewalConfirmation.value = null;
+    selectedRenewLine.value = null;
     renewDraft.lineId = null;
-    if (needsPayment) router.push(walletPath.value);
+    if (created?.status === "replacement_required") {
+      showSuccess("原 IP 不可用，需客户本人确认更换后才能付款");
+      router.push(`${orderBasePath.value}/${created.id}`);
+    } else if (needsPayment) router.push(walletPath.value);
   }
 }
 async function readNotification(item) {
@@ -1453,7 +1487,7 @@ onMounted(load);
                   v-for="order in orders.slice(0, 5)"
                   :key="order.id"
                   class="compact-row"
-                  @click="router.push(`/client/orders/${order.id}`)"
+                  @click="router.push(`${orderBasePath}/${order.id}`)"
                 >
                   <span
                     ><b>{{ order.product_name }}</b
@@ -1517,7 +1551,7 @@ onMounted(load);
                 v-for="order in orders"
                 :key="order.id"
                 class="table-row"
-                @click="router.push(`/client/orders/${order.id}`)"
+                @click="router.push(`${orderBasePath}/${order.id}`)"
               >
                 <span data-label="订单"
                   ><b>{{ order.order_no }}</b
@@ -1564,9 +1598,8 @@ onMounted(load);
               v-if="route.query.created"
               class="workspace-alert success-alert"
             >
-              订单已创建。支付功能尚未接通，当前状态为“{{
-                statusText[detail?.status] || detail?.status
-              }}”。
+              <template v-if="detail?.payment_status === 'credit_approved'">赊账已批准，款项尚未结清。</template>
+              <template v-else>订单已创建，当前状态为“{{ statusText[detail?.status] || detail?.status }}”。</template>
             </div>
             <section v-if="detail" class="workspace-panel detail-panel">
               <div class="detail-heading">
@@ -1636,6 +1669,12 @@ onMounted(load);
                   <dd>{{ detail.remark || "—" }}</dd>
                 </div>
               </dl>
+              <p v-if="detail.order_type === 'purchase'" class="detail-pay-notice">已交付 {{ detail.delivered_quantity }}/{{ detail.quantity }} 条 · 已退款 {{ detail.refunded_quantity || 0 }} 条</p>
+              <div v-if="detail.status === 'replacement_required' || replacementRequired" class="detail-pay">
+                <p>原 IP 已不可用。确认更换后将分配新 IP，原线路不会恢复。</p>
+                <button v-if="workspace === 'client'" type="button" class="button" :disabled="busy" @click="acceptReplacement">同意更换 IP，继续办理</button>
+                <p v-else>等待客户本人确认。</p>
+              </div>
               <div v-if="detailPayable" class="detail-pay">
                 <div class="detail-pay-head">
                   <span>应付金额</span>
@@ -1673,7 +1712,7 @@ onMounted(load);
               <div class="detail-actions">
                 <button
                   class="outline-action"
-                  @click="router.push('/client/orders')"
+                  @click="router.push(orderBasePath)"
                 >
                   <ChevronRight class="back-icon" :size="15" />返回订单</button
                 ><button
@@ -1686,7 +1725,7 @@ onMounted(load);
                 <button
                   v-if="
                     workspace !== 'sales' &&
-                    ['pending_payment', 'pending_confirm', 'renewal'].includes(
+                    ['pending_payment', 'pending_confirm', 'renewal', 'replacement_required'].includes(
                       detail.status,
                     )
                   "
@@ -2041,7 +2080,7 @@ onMounted(load);
           <template v-else-if="page === 'client-buy'"><ClientBuyPanel /></template>
           <template v-else-if="page === 'renewals'"
             ><div class="workspace-alert">
-              续费订单不会自动扣款；选择余额或在线支付后到账户余额完成付款，付款成功即延长到期时间，选择“联系经理确认”则由管理员人工完成。
+              创建续费订单不会扣款。原 IP 不可用时，须客户本人同意更换后才能付款。需要上游续费的线路，确认成功后才更新到期时间。
             </div>
             <section class="workspace-panel">
               <div class="panel-head"><h2>可续费线路</h2><span>{{ renewalLines.length }} / {{ lines.length }} 条</span></div>
@@ -2095,7 +2134,7 @@ onMounted(load);
                 v-if="renewLine && renewLine.status === 'disabled'"
                 class="renewal-suspended"
               >
-                该线路当前已停用{{ renewLine.suspended_reason ? `：${renewLine.suspended_reason}` : "" }}。续费付款成功后会自动恢复使用，无需再联系经理。
+                该线路当前已停用{{ renewLine.suspended_reason ? `：${renewLine.suspended_reason}` : "" }}。请先核对原线路是否可续费。
               </p>
               <label
                 >续费周期<select v-model="renewDraft.billing_days">
@@ -2111,13 +2150,13 @@ onMounted(load);
                 </select></label
               ><label
                 >支付方式<select v-model="renewDraft.payment_method">
-                  <option value="contact_manager">联系经理确认（人工完成）</option>
+                  <option value="contact_manager">联系经理</option>
                   <option v-if="workspace !== 'sales'" value="balance">余额支付</option>
                   <option v-if="workspace !== 'sales'" value="online">在线支付</option>
                 </select></label
               >
               <p class="renewal-hint">
-                余额或在线支付会在账户余额页完成付款，付款成功后线路到期时间自动延长；选择“联系经理确认”则由管理员人工完成。
+                {{ workspace === 'sales' ? '仅代客建单，不能代付。' : '余额或在线支付由客户本人完成。' }}联系经理的订单可登记到账或由管理员批准赊账。
                 <template v-if="renewUnitPrice != null"
                   >本档单价 {{ money(renewUnitPrice) }}。</template
                 >
@@ -2143,7 +2182,7 @@ onMounted(load);
                 v-for="order in renewals"
                 :key="order.id"
                 class="compact-row"
-                @click="router.push(`/client/orders/${order.id}`)"
+                @click="router.push(`${orderBasePath}/${order.id}`)"
               >
                 <span
                   ><b>{{ order.order_no }}</b
@@ -2653,6 +2692,7 @@ onMounted(load);
             ><div class="workspace-toolbar">
               <select v-model="orderStatus">
                 <option value="">全部状态</option>
+                <option value="credit_approved">赊账未收</option>
                 <option
                   v-for="status in [
                     ...orderStatusOptions,
@@ -2723,12 +2763,12 @@ onMounted(load);
                   <dd>{{ dateTime(order.created_at) }}</dd>
                 </div>
               </dl>
+              <p v-if="order.order_type === 'purchase'">已交付 {{ order.delivered_quantity }}/{{ order.quantity }} 条 · 已退 {{ order.refunded_quantity || 0 }} 条</p>
+              <OrderSettlement :order="order" @changed="loadOrders" />
               <div class="admin-actions">
                 <button
                   v-if="
                     [
-                      'pending_confirm',
-                      'pending_payment',
                       'paid',
                       'processing',
                     ].includes(order.status) && order.order_type !== 'renewal' && order.source_type !== 'resource_pool'
@@ -2750,9 +2790,7 @@ onMounted(load);
                   手动交付</button
                 ><button
                   v-if="
-                    ['pending_delivery', 'partially_delivered'].includes(
-                      order.status,
-                    ) && order.order_type !== 'renewal' && order.source_type !== 'resource_pool'
+                    order.status === 'pending_delivery' && order.order_type === 'purchase' && order.source_type !== 'resource_pool'
                   "
                   class="text-action"
                   :disabled="busy"
@@ -2768,14 +2806,7 @@ onMounted(load);
                   人工完成续费</button
                 ><button
                   v-if="
-                    ![
-                      'delivered',
-                      'partially_delivered',
-                      'completed',
-                      'cancelled',
-                      'refunding',
-                      'refunded',
-                    ].includes(order.status)
+                    order.payment_status === 'unpaid' && ['pending_confirm', 'pending_payment', 'renewal', 'replacement_required'].includes(order.status)
                   "
                   class="danger-action"
                   :disabled="busy"
@@ -3003,8 +3034,8 @@ onMounted(load);
         <div class="renewal-confirm-warning">
           {{
             customerRenewalConfirmation.payment_method === "contact_manager"
-              ? "提交后由管理员人工确认完成，确认前线路到期时间保持不变。"
-              : "创建后需在账户余额页完成付款，付款成功后线路到期时间自动延长。"
+              ? "提交后待客户付款、管理员登记到账或批准赊账。"
+              : "创建后请在账户余额页完成付款。续费结果以订单详情为准。"
           }}
         </div>
         <p v-if="error" class="renewal-confirm-error" role="alert">

@@ -10,7 +10,7 @@ import httpx
 import pytest
 
 from app.suppliers.base import (
-    SupplierBusinessError, SupplierCapabilityUnsupportedError, SupplierInvalidResponseError,
+    SupplierBusinessError, SupplierCapabilityUnsupportedError, SupplierInvalidResponseError, SupplierTimeoutError,
 )
 from app.suppliers.global_proxy import (
     BUY_ORDER_ENDPOINT, REFUND_ENDPOINT, RENEW_ORDER_ENDPOINT, SUB_ACCOUNTS_ENDPOINT,
@@ -86,8 +86,30 @@ def test_buy_rejects_account_count_mismatch():
     def handler(request):
         return reply({"sub_accounts": [account_row()], "order_number": "X"})
 
-    with pytest.raises(SupplierInvalidResponseError, match="数量不符"):
+    with pytest.raises(SupplierInvalidResponseError, match="数量不符") as exc:
         adapter(handler).buy_static_ip(quantity=2, timelen=1, country_code="US")
+    assert exc.value.partial_result.order_number == "X"
+    assert [item.external_id for item in exc.value.partial_result.accounts] == ["9"]
+
+
+@pytest.mark.parametrize("endpoint", [BUY_ORDER_ENDPOINT, RENEW_ORDER_ENDPOINT, REFUND_ENDPOINT])
+def test_timeout_never_replays_supplier_write(endpoint):
+    """即使没有收到响应，上游也可能已经扣费或退单。"""
+    calls = []
+
+    def timeout(request):
+        calls.append(request.url.path)
+        raise httpx.ReadTimeout("模拟无响应", request=request)
+
+    client = adapter(timeout)
+    with pytest.raises(SupplierTimeoutError):
+        if endpoint == BUY_ORDER_ENDPOINT:
+            client.buy_static_ip(quantity=1, timelen=1, country_code="US")
+        elif endpoint == RENEW_ORDER_ENDPOINT:
+            client.renew_static_ip(sub_account_ids=[9], timelen=1)
+        else:
+            client.request_refund(order_product_buy_id=16874, sub_account_ids=[9], remark="客户取消")
+    assert calls == [endpoint]
 
 
 @pytest.mark.parametrize("kwargs", [

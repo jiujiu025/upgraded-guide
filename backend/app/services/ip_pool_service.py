@@ -25,7 +25,7 @@ import json
 import re
 from datetime import datetime, timedelta
 
-from sqlalchemy import func, select
+from sqlalchemy import and_, func, or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -38,7 +38,8 @@ from app.services.transit_credentials import (
     encrypt_transit_secret,
 )
 
-STATUS_LABELS = {"idle": "空闲", "reserved": "已占位", "in_use": "使用中", "disabled": "已停用"}
+STATUS_LABELS = {"idle": "空闲", "reserved": "已占位", "in_use": "使用中", "disabled": "已停用",
+                 "refund_hold": "退款待处置", "release_check": "到期待核查"}
 SOURCE_LABELS = {"supplier": "上游采购", "manual": "手动录入"}
 
 # 手动录入只接收静态住宅：运营补的是"上游没有的号段"，
@@ -151,11 +152,12 @@ def register_supplier_ip(
         country_name=name, city_name=city_name, segment=segment_of(ip), ip_type=ip_type,
         status="idle", expires_at=expires_at,
     )
-    db.add(asset)
     try:
-        db.flush()
+        # 同一批其他出口已经入账，唯一键冲突只能撤回当前这一条。
+        with db.begin_nested():
+            db.add(asset)
+            db.flush()
     except IntegrityError:
-        db.rollback()
         return None
     write_log(db, "info", "ip_pool", "asset_registered",
               f"IP {ip}:{port_value} 已入库（上游采购）",
@@ -340,6 +342,8 @@ def _asset_view(db: Session, asset: IpAsset) -> dict:
         "customer_name": customer.name if customer else None,
         "order_id": asset.order_id,
         "line_id": asset.line_id,
+        "last_line_id": asset.last_line_id,
+        "updated_at": asset.updated_at,
         "expires_at": asset.expires_at,
         "note": asset.note,
         # 标签色必须回传：不回的话前端永远渲染成无颜色，
@@ -376,6 +380,8 @@ def assets_summary(db: Session) -> dict:
         "total": count(),
         "idle": count(IpAsset.status == "idle"),
         "in_use": count(IpAsset.status == "in_use"),
+        "refund_hold": count(IpAsset.status == "refund_hold"),
+        "release_check": count(IpAsset.status == "release_check"),
         "manual": count(IpAsset.source == "manual"),
         "supplier": count(IpAsset.source == "supplier"),
         "forwarded": configured,
@@ -440,6 +446,27 @@ def mark_in_use(db: Session, asset: IpAsset, *, customer_id: int, order_id: int 
               detail=f"订单=#{order_id or '-'} 线路=#{line_id or '-'}", actor=actor)
 
 
+def hold_refunded_assets(db: Session, order: Order, *, line_ids: list[int]) -> None:
+    # 手工分配可能只挂了线路。订单和线路同时存在时必须都匹配，不能按一侧覆盖另一侧的归属。
+    matched = [and_(IpAsset.order_id == order.id, IpAsset.line_id.is_(None))]
+    if line_ids:
+        matched.append(and_(
+            or_(IpAsset.order_id == order.id, IpAsset.order_id.is_(None)),
+            or_(IpAsset.line_id.in_(line_ids), and_(
+                # 到期任务已清空当前归属；仅仍在核查的资源可用历史线路匹配。
+                IpAsset.status == "release_check", IpAsset.line_id.is_(None),
+                IpAsset.last_line_id.in_(line_ids),
+            )),
+        ))
+    assets = db.scalars(select(IpAsset).where(
+        or_(IpAsset.customer_id == order.customer_id, IpAsset.customer_id.is_(None)),
+        or_(*matched),
+    ).with_for_update().execution_options(populate_existing=True))
+    for asset in assets:
+        asset.order_id = order.id
+        asset.status = "refund_hold"
+
+
 def release_for_line(db: Session, line_id: int, *, actor=None) -> int:
     """线路被删/退回时把 IP 放回池子，避免永久锁死一个 IP。
 
@@ -448,9 +475,12 @@ def release_for_line(db: Session, line_id: int, *, actor=None) -> int:
     """
     if not line_id:
         return 0
-    rows = db.scalars(select(IpAsset).where(IpAsset.line_id == line_id)).all()
+    rows = db.scalars(select(IpAsset).where(
+        IpAsset.line_id == line_id, IpAsset.status.not_in(("refund_hold", "release_check")),
+    ).with_for_update()).all()
     for asset in rows:
-        asset.status = "idle"
+        asset.last_line_id = line_id
+        asset.status = "disabled" if asset.expires_at and asset.expires_at <= utcnow() else "idle"
         asset.customer_id = None
         asset.order_id = None
         asset.line_id = None
@@ -469,7 +499,8 @@ def claim_idle_asset(
     """
     query = (
         select(IpAsset)
-        .where(IpAsset.status == "idle", IpAsset.source == "manual")
+        .where(IpAsset.status == "idle", IpAsset.source == "manual",
+               (IpAsset.expires_at.is_(None) | (IpAsset.expires_at > utcnow()))).with_for_update()
     )
     if country_code:
         query = query.where(IpAsset.country_code == country_code.upper())
