@@ -120,23 +120,26 @@ def accrue_sales_commission(
     return entry
 
 
-def reverse_sales_commission(db: Session, payment_order, actor_user_id: int, reason: str) -> SalesCommissionEntry | None:
+def reverse_sales_commission(db: Session, payment_order, actor_user_id: int, reason: str,
+                             *, net_cents: int = 0) -> SalesCommissionEntry | None:
     original_entries = db.scalars(select(SalesCommissionEntry).where(
         SalesCommissionEntry.payment_order_id == payment_order.id,
         SalesCommissionEntry.amount_cents > 0,
     )).all()
     if not original_entries:
         return None
-    existing_key = f"order-refund:{payment_order.id}"
+    existing_key = f"order-refund:{payment_order.id}" + (":partial" if net_cents else "")
     existing = db.scalar(select(SalesCommissionEntry).where(SalesCommissionEntry.idempotency_key == existing_key))
     if existing:
         return existing
     original = original_entries[0]
-    reversed_cents = sum(abs(item.amount_cents) for item in db.scalars(select(SalesCommissionEntry).where(
+    reversals = db.scalars(select(SalesCommissionEntry).where(
         SalesCommissionEntry.payment_order_id == payment_order.id,
         SalesCommissionEntry.amount_cents < 0,
-    )).all())
-    remaining = max(0, original.amount_cents - reversed_cents)
+    )).all()
+    # 按实际净收款重新取整，再求差额；分别对两次退款取整可能多冲一分。
+    target = int((Decimal(net_cents) * original.rate_basis_points / 10000).quantize(Decimal("1"), rounding=ROUND_HALF_UP))
+    remaining = max(0, original.amount_cents + sum(item.amount_cents for item in reversals) - target)
     if remaining == 0:
         return None
     entry = SalesCommissionEntry(
@@ -145,7 +148,7 @@ def reverse_sales_commission(db: Session, payment_order, actor_user_id: int, rea
         order_id=original.order_id,
         payment_order_id=payment_order.id,
         amount_cents=-remaining,
-        basis_cents=-int(payment_order.amount_cents),
+        basis_cents=net_cents - original.basis_cents - sum(item.basis_cents for item in reversals),
         rate_basis_points=original.rate_basis_points,
         idempotency_key=existing_key,
         actor_user_id=actor_user_id,

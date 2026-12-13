@@ -1,7 +1,6 @@
 """已知缺陷固化用例：购买 → 采购 → 中转交付（运营/直播专线）链路。
 
-这 4 个用例**断言的是当前的错误行为**，用来把缺陷钉住、防止被当成"偶发"忽略。
-修好之后这些用例会失败——那时应该反过来改断言，而不是删掉它们。
+覆盖中转部分成功、凭据缺失、事务边界和上游部分成交。
 
 对应清单：docs/购买续费与专线链路缺陷清单-2026-11-30.md
 
@@ -18,7 +17,7 @@ from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 
 from app.models import (
-    Customer, CustomerLine, Order, Procurement, Product, Region, RetailPriceRule,
+    Customer, CustomerLine, IpAsset, Order, Procurement, Product, Region, RetailPriceRule,
     TransitProvision, TransitRoute, TransitVps, User,
 )
 from app.models.base import Base
@@ -130,8 +129,8 @@ def _patch(monkeypatch, panel):
 
 
 # ---------------------------------------------------------------- 复现 1 & 2
-def test_quantity_2_transit_retry_cannot_recover_missing_line(ctx, monkeypatch):
-    """数量 2 + 第一条中转就失败 → 重试只补已有记录，第二条永远拿不到。"""
+def test_quantity_2_transit_retry_recovers_missing_line(ctx, monkeypatch):
+    """选机失败也必须保留未交付序号，管理员补开不能再买一次。"""
     session, order = ctx
     panel = FakePanel()
     _patch(monkeypatch, panel)
@@ -151,19 +150,27 @@ def test_quantity_2_transit_retry_cannot_recover_missing_line(ctx, monkeypatch):
         return real_pick(db, group_code, pinned_vps_id)
 
     monkeypatch.setattr(transit_service, "pick_vps", flaky_pick)
-    with pytest.raises(Transi):
-        provision_transit(session, order=order, accounts=[FakeAccount("1.1.1.1"), FakeAccount("2.2.2.2")],
-                          country_code="US")
+    purchases = []
+    class Adapter:
+        def buy_static_ip(self, **kwargs):
+            purchases.append(kwargs)
+            return PurchaseResult(order_number="UP-2", accounts=(FakeAccount("1.1.1.1"), FakeAccount("2.2.2.2")))
+    monkeypatch.setattr(procurement_service, "build_readonly_adapter", lambda *a, **k: Adapter())
+    monkeypatch.setattr(procurement_service, "auto_procurement_enabled", lambda db: True)
+    record = procurement_service.auto_procure_order(session, order)
+    assert order.status == "partially_delivered" and order.delivered_quantity == 1
+    assert record.status == "awaiting_transit"
     assert len(panel.added) == 1
     monkeypatch.setattr(transit_service, "pick_vps", real_pick)
 
-    # 第二轮（面板恢复）：重试只看已有记录
-    endpoints = transit_service.retry_provision(session, order=order)
-
-    # 疑点成立：只返回 1 条，第二条（2.2.2.2）永远不会被配置
-    assert len(endpoints) == 1
+    created = procurement_service.deliver_pending_transit(session, order)
+    assert len(created) == 1 and len(panel.added) == 2 and len(purchases) == 1
+    assert order.status == "delivered" and order.delivered_quantity == 2
     records = session.scalars(select(TransitProvision)).all()
-    assert {r.line_index for r in records} == {1}, "line_index=2 从来没有记录"
+    assert {r.line_index for r in records} == {1, 2}
+    assets = session.scalars(select(IpAsset)).all()
+    assert len(assets) == 2 and all(a.status == "in_use" for a in assets)
+    assert {a.line_id for a in assets} == {r.line_id for r in records}
 
 
 class _Boom(Exception):
@@ -198,35 +205,67 @@ def test_retry_loses_exit_ip_when_encryption_key_missing(ctx, monkeypatch):
 
 
 # ---------------------------------------------------------------- 复现 3
-def test_retry_provision_does_not_persist_new_records_before_delivery(ctx, monkeypatch):
-    """retry_provision / provision_transit 内部只 flush 不 commit。
-
-    调用方（后台重试任务）一旦抛异常，入站已建在面板上、本地记录却回滚，
-    下次重试会用新端口再建一条 —— 面板上留下孤儿入站并占用端口配额。
-    """
+def test_retry_keeps_inbound_after_save_failure_and_outer_rollback(ctx, monkeypatch):
+    """后台交付边界必须保存面板已经创建的入站，否则重试会占用第二个端口。"""
     session, order = ctx
     panel = FakePanel()
     _patch(monkeypatch, panel)
+    session.autoflush = False
     order.quantity = 1
+    order.status = "pending_transit"
+    transit_service.prepare_transit(session, order, [FakeAccount("3.3.3.3")])
     session.commit()
 
-    # 第一条建站成功，然后 simulate 调用方异常回滚
-    provision_transit(session, order=order, accounts=[FakeAccount("3.3.3.3")], country_code="US")
-    assert len(panel.added) == 1
-    session.rollback()  # 等价于调用方没有 commit 就回滚
+    def fail_save(config):
+        raise transit_service.XuiError("模拟模板保存失败")
 
-    assert session.scalar(select(TransitProvision)) is None
-    # 面板上已有入站，本地没有记录 → 下一条会重新分配端口
-    provision_transit(session, order=order, accounts=[FakeAccount("3.3.3.3")], country_code="US")
-    assert len(panel.added) == 2
-    assert panel.added[0]["port"] != panel.added[1]["port"]
+    with monkeypatch.context() as patch:
+        patch.setattr(panel, "save_xray_template", fail_save)
+        with pytest.raises(transit_service.TransitProvisionError):
+            procurement_service.deliver_pending_transit(session, order)
+    session.rollback()
+    record = session.scalars(select(TransitProvision)).one()
+    assert record.attempt_count == 1 and record.inbound_id == panel.added[0]["id"]
+    assert record.inbound_port == panel.added[0]["port"] and record.status == "inbound_created"
+    created = procurement_service.deliver_pending_transit(session, order)
+    assert created == [record.line_id] and record.attempt_count == 2 and record.status == "configured"
+    assert len(panel.added) == 1
+
+
+def test_restore_only_matching_historical_purchase_then_block_refunded_retry(ctx, monkeypatch):
+    """旧单可能根本没生成中转记录，不能仅凭 IP 相同就占用另一笔采购。"""
+    from app.services.ip_pool_service import encrypt_credentials
+    session, order = ctx
+    panel = FakePanel()
+    _patch(monkeypatch, panel)
+    order.quantity, order.status = 1, "pending_transit"
+    ip = "192.0.2.10"
+    purchase = Procurement(order_id=order.id, line_index=0, external_order_no="UP-10", status="awaiting_transit",
+                           response_payload=json.dumps([{"ip": ip, "port": 1080}]))
+    session.add(purchase)
+    session.flush()
+    asset = IpAsset(ip=ip, port=1080, procurement_id=purchase.id, source_ref="OTHER",
+                    encrypted_credentials=encrypt_credentials(ip, 1080, "user", "test"))
+    session.add(asset)
+    session.commit()
+    with pytest.raises(transit_service.TransitNotConfigured):
+        procurement_service.deliver_pending_transit(session, order)
+    assert not panel.added and not session.scalar(select(TransitProvision))
+    asset.source_ref = purchase.external_order_no
+    session.commit()
+    assert procurement_service.deliver_pending_transit(session, order) == [asset.line_id]
+    assert asset.status == "in_use" and asset.order_id == order.id
+    order.status = order.payment_status = "refunded"
+    order.refunded_quantity = 1
+    session.commit()
+    with pytest.raises(ValueError):
+        procurement_service.deliver_pending_transit(session, order)
+    assert len(panel.added) == 1 and session.query(CustomerLine).count() == 1
 
 
 # ---------------------------------------------------------------- 复现 4
-def test_auto_procure_ignores_remaining_quantity_after_partial_success(ctx, monkeypatch):
-    """采购记成功但只交付了 1 条（占位失败/循环中断），订单停在 partially_delivered，
-    再次触发 auto_procure_order 直接返回成功记录，剩余数量永远不会补。
-    """
+def test_auto_procure_requires_manual_check_after_short_supply(ctx, monkeypatch):
+    """上游短供只能交付确认的部分，余量转人工，不能把原订单再采购一遍。"""
     session, order = ctx
     panel = FakePanel()
     _patch(monkeypatch, panel)
@@ -247,8 +286,8 @@ def test_auto_procure_ignores_remaining_quantity_after_partial_success(ctx, monk
     assert order.delivered_quantity == 1
 
     again = procurement_service.auto_procure_order(session, order)
-    # 疑点成立：直接返回旧记录，没有补采第 2 条
-    assert again.status == "succeeded"
+    # 上游结果不完整不能算成功，也不能按原数量自动再买。
+    assert again.status == "manual" and again.error_code == "PARTIAL_RESULT"
     session.refresh(order)
     assert order.delivered_quantity == 1
     assert order.status == "partially_delivered"

@@ -9,6 +9,7 @@ import {
   MessageSquare, Package, Pencil, RefreshCw, Search, ShieldCheck, ShoppingCart, UserPlus, UserRound, Users, X,
 } from 'lucide-vue-next'
 import { getAdminCustomer, getAdminCustomerRecords, getAdminCustomers, getAdminSalesOptions, createAdminCustomer, createOfflineRecharge, resetAdminUserPassword, updateAdminCustomer, startImpersonation, logout as endSession, suspendAdminLine, resumeAdminLine } from '../api'
+import { createCustomerAccount } from '../api'
 import TablePager from '../components/TablePager.vue'
 import { session } from '../api/session'
 import { getAdminNavigation } from '../navigation/adminNavigation'
@@ -163,6 +164,21 @@ async function createCustomer() {
   } finally {
     saving.value = false
   }
+}
+
+async function bindAccount() {
+  const customer = detail.value?.customer
+  if (!customer || customer.user_id || saving.value) return
+  saving.value = true
+  error.value = ''
+  try {
+    const password = randomCustomerPassword()
+    const { data } = await createCustomerAccount(customer.id, { username: randomCustomerUsername(), password })
+    credentialReceipt.value = { customerId: customer.id, name: customer.name, username: data.username, password }
+    credentialCopied.value = false
+    await loadDetail()
+  } catch (err) { error.value = err.userMessage || '补建账号失败，请核对客户资料' }
+  finally { saving.value = false }
 }
 
 async function resetCustomerPassword() {
@@ -645,6 +661,9 @@ onMounted(async () => {
                 <div class="form-actions"><button class="secondary-control" type="button" :disabled="saving" @click="cancelEdit">取消</button><button class="primary-control" type="submit" :disabled="saving">{{ saving ? '保存中…' : '保存资料' }}</button></div>
               </form>
               <dl v-else class="customer-data-grid"><div><dt>客户名称</dt><dd>{{ detail.customer.name }}</dd></div><div><dt>登录账号</dt><dd>{{ detail.customer.username || '未绑定' }}</dd></div><div><dt>手机号</dt><dd>{{ detail.customer.phone || '—' }}</dd></div><div><dt>邮箱</dt><dd>{{ detail.customer.email || '—' }}</dd></div><div><dt>客户等级</dt><dd>{{ detail.customer.level === 'vip' ? '重点客户' : '标准客户' }}</dd></div><div><dt>业务归属</dt><dd>{{ detail.customer.sales_name || '未分配' }}</dd></div><div><dt>创建时间</dt><dd>{{ dateLabel(detail.customer.created_at) }}</dd></div><div><dt>最近更新</dt><dd>{{ dateLabel(detail.customer.updated_at) }}</dd></div></dl>
+              <div v-if="!editing && !detail.customer.user_id" class="customer-password-reset">
+                <button class="secondary-control" type="button" :disabled="saving" @click="bindAccount"><UserPlus :size="15" />为当前客户补建登录账号</button>
+              </div>
               <div v-if="!editing && detail.customer.user_id" class="customer-password-reset">
                 <div class="password-reset-head"><span><KeyRound :size="16" /><b>重置登录密码</b></span><button class="text-control" type="button" @click="preparePasswordReset"><RefreshCw :size="14" />随机生成</button></div>
                 <form class="password-reset-form" @submit.prevent="resetCustomerPassword"><label><span>新密码</span><input v-model="passwordForm.new_password" type="password" minlength="10" maxlength="128" autocomplete="new-password" required /></label><label><span>确认新密码</span><input v-model="passwordForm.confirm_password" type="password" minlength="10" maxlength="128" autocomplete="new-password" required /></label><button class="secondary-control" type="submit" :disabled="saving">{{ saving ? '重置中…' : '重置密码' }}</button></form><small class="password-reset-note">密码只保存哈希；重置会撤销所有现有登录会话，系统不会保存明文供以后查看。</small>

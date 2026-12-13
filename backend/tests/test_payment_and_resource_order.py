@@ -9,16 +9,23 @@
 
 这里直接调用路由函数（不经过 HTTP），把「能不能真正落库」钉住。
 """
-from datetime import datetime
+from datetime import datetime, timedelta
 from uuid import uuid4
 
 import pytest
-from fastapi import BackgroundTasks
+from fastapi import BackgroundTasks, HTTPException
 from sqlalchemy import create_engine, select
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 
-from app.api.finance_routes import IdempotencyIn, pay_order_with_balance
+from app.api.finance_routes import (IdempotencyIn, pay_order_with_balance, RefundIn, record_completed_refund,
+                                    admin_finance_summary, refund_preview)
+from app.api.customer_admin_routes import create_existing_customer_account, CustomerAccountIn
+from app.models import CustomerLine, IpAsset
+from app.models.base import utcnow
+from app.services.order_service import claim_delivery_slot
+from app.services.finance_export_service import _payment_rows
+from app.tasks.lines import expire_lines
 from app.api.routes import AdminResourceOrderIn, admin_create_resource_order
 from app.core.security import hash_password
 from app.models import (
@@ -96,6 +103,102 @@ def test_balance_payment_succeeds_and_records_commission_actor(db):
     assert entry.amount_cents == 1500
     # 付款人是客户本人；此前这里传的是 User 对象，绑定参数直接报错。
     assert entry.actor_user_id == customer_user.id
+
+
+def test_partial_then_remaining_refund_keeps_commission_wallet_and_lines_in_sync(db):
+    """部分退款不能复用全退幂等键，也不能让同一笔实收在导出里变成两笔。"""
+    _, product, sales, admin, buyer, customer = _base_records(db)
+    wallet = WalletAccount(user_id=buyer.id, balance_cents=100000)
+    order = Order(order_no="TEST-REFUND", customer_id=customer.id, product_id=product.id,
+                  quantity=10, amount=1000, total_amount=1000, status="pending_payment", payment_method="balance")
+    db.add_all([order, wallet])
+    db.commit()
+    pay_order_with_balance(order.id, IdempotencyIn(idempotency_key=str(uuid4())), BackgroundTasks(), db, buyer)
+    order.status = "partially_delivered"
+    order.delivered_quantity = 8
+    now = utcnow()
+    for i in range(8):
+        line = CustomerLine(order_id=order.id, customer_id=customer.id, node_id=1, product_id=product.id,
+                            started_at=now, expires_at=now + timedelta(days=30))
+        db.add(line)
+        db.flush()
+        db.add(IpAsset(ip=f"192.0.2.{i+1}", status="in_use", customer_id=customer.id, order_id=order.id, line_id=line.id))
+    db.commit()
+    request = RefundIn(refund_already_completed=True, reason="未交付", scope="undelivered",
+                       expected_quantity=2, expected_amount_cents=20000)
+    assert refund_preview(order.id, db, admin) == {"channel": "balance", "remaining_cents": 100000,
+                                                    "missing": 2, "undelivered_cents": 20000}
+    with pytest.raises(HTTPException):
+        record_completed_refund(order.id, request.model_copy(update={"expected_quantity": 3}), db, admin)
+    assert wallet.balance_cents == 0
+    assert record_completed_refund(order.id, request, db, admin)["amount_cents"] == 20000
+    with pytest.raises(HTTPException):
+        record_completed_refund(order.id, request, db, admin)
+    assert not claim_delivery_slot(db, order.id, now)
+    assert order.refunded_quantity == 2 and wallet.balance_cents == 20000
+    assert refund_preview(order.id, db, admin)["remaining_cents"] == 80000
+    assert db.query(CustomerLine).filter_by(status="active").count() == 8
+    assert admin_finance_summary(db=db, _=admin)["totals"]["sales_cents"] == 80000
+    assert sum(db.scalars(select(SalesCommissionEntry.amount_cents))) == 12000
+    final = RefundIn(refund_already_completed=True, reason="退余款", expected_amount_cents=80000)
+    assert record_completed_refund(order.id, final, db, admin)["amount_cents"] == 80000
+    assert wallet.balance_cents == 100000 and order.status == "refunded"
+    assert sum(db.scalars(select(SalesCommissionEntry.amount_cents))) == 0
+    assert admin_finance_summary(db=db, _=admin)["totals"]["sales_cents"] == 0
+    rows = list(_payment_rows(db, now - timedelta(days=1), now + timedelta(days=1)))
+    assert len(rows) == 1 and rows[0][6:8] == [100000, 100000]
+    expire_lines(db, now=now + timedelta(days=31))
+    assert db.query(CustomerLine).filter_by(status="disabled").count() == 8
+    assert db.query(IpAsset).filter_by(status="refund_hold").count() == 8
+
+
+def test_full_refund_holds_line_only_assets_without_reclaiming_other_owners(db):
+    """手工分配没有订单号，按订单单查会漏；只查历史线路又会误收回已另行分配的资源。"""
+    _, product, _, admin, buyer, customer = _base_records(db)
+    order = Order(order_no="REFUND-DIRECT", customer_id=customer.id, product_id=product.id,
+                  amount=100, total_amount=100, status="pending_payment", payment_method="balance")
+    other = Order(order_no="NOT-REFUNDED", customer_id=customer.id, product_id=product.id, amount=100)
+    another = Customer(name="其他客户", email="other@example.com")
+    db.add_all([order, other, another, WalletAccount(user_id=buyer.id, balance_cents=10000)])
+    db.commit()
+    pay_order_with_balance(order.id, IdempotencyIn(idempotency_key=str(uuid4())), BackgroundTasks(), db, buyer)
+    now = utcnow()
+    line, unrelated = [CustomerLine(order_id=item.id, customer_id=customer.id, node_id=1, product_id=product.id,
+                                    started_at=now, expires_at=now + timedelta(days=30)) for item in (order, other)]
+    db.add_all([line, unrelated])
+    db.flush()
+    manual = IpAsset(ip="192.0.2.1", source="manual", status="in_use", line_id=line.id, customer_id=customer.id)
+    pending = IpAsset(ip="192.0.2.2", status="release_check", last_line_id=line.id)
+    untouched = [
+        IpAsset(ip="192.0.2.3", status="in_use", line_id=line.id, customer_id=another.id),
+        IpAsset(ip="192.0.2.4", status="in_use", line_id=line.id, order_id=other.id),
+        IpAsset(ip="192.0.2.5", status="in_use", line_id=unrelated.id, order_id=order.id),
+        IpAsset(ip="192.0.2.6", status="in_use", last_line_id=line.id, customer_id=another.id),
+        IpAsset(ip="192.0.2.7", status="idle", last_line_id=line.id),
+    ]
+    db.add_all([manual, pending, *untouched])
+    db.commit()
+    record_completed_refund(order.id, RefundIn(refund_already_completed=True, reason="普通购买全退"), db, admin)
+    db.expire_all()
+    assert line.status == "disabled" and unrelated.status == "active"
+    assert manual.status == pending.status == "refund_hold"
+    assert manual.order_id == pending.order_id == order.id
+    assert manual.line_id == pending.last_line_id == line.id and manual.customer_id == customer.id
+    assert [item.status for item in untouched] == ["in_use"] * 4 + ["idle"]
+
+
+def test_bind_missing_account_preserves_customer_sales_and_orders(db):
+    _, product, sales, admin, _, customer = _base_records(db)
+    customer.user_id = None
+    order = Order(order_no="TEST-OLD", customer_id=customer.id, product_id=product.id, amount=100)
+    db.add(order)
+    db.commit()
+    payload = CustomerAccountIn(username="old_customer", password="Test_1234567")
+    result = create_existing_customer_account(customer.id, payload, db, admin)
+    assert result["id"] == order.customer_id == customer.id and customer.sales_id == sales.id
+    assert db.scalar(select(WalletAccount).where(WalletAccount.user_id == result["user_id"])).balance_cents == 0
+    with pytest.raises(HTTPException):
+        create_existing_customer_account(customer.id, payload, db, admin)
 
 
 def test_resource_pool_order_creation_succeeds(db):

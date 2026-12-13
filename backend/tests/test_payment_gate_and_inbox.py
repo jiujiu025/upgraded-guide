@@ -3,15 +3,16 @@
 两条规则（2026-11-09 定）：
 
 1. **先收钱再发货**：余额/在线支付的订单未收款时不能确认、不能交付；线下转账
-   （``contact_manager``）保留先确认后到账的现网流程，但审计里要留收款状态。
+   （``contact_manager``）必须显式批准赊账才允许先交付。
 2. **长会话看到的是最新消息**：``order=desc`` 让第一页返回最近 N 条，
    避免会话超过 100 条后只看到最早的对话。
 """
+from uuid import uuid4
 from datetime import timedelta
 
 import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy import create_engine
+from sqlalchemy import create_engine, select
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 
@@ -19,7 +20,7 @@ from app.core.security import hash_password
 from app.db import get_db
 from app.main import app
 from app.models import (
-    Customer, InboxMessage, Node, Order, Product, Region, User, WalletAccount,
+    Customer, InboxMessage, Node, Order, Product, Region, User, WalletAccount, PaymentOrder, SalesCommissionEntry,
 )
 from app.models.base import Base, utcnow
 from app.services.registration_service import registration_rate_limiter
@@ -136,19 +137,60 @@ def test_paid_order_can_be_confirmed_and_delivered(api):
     assert delivered.status_code == 200, delivered.text
 
 
-def test_contact_manager_order_keeps_offline_flow(api):
-    """线下转账现实里就是先确认后到账，闸门不能把这条流程堵死。"""
+def test_contact_manager_order_keeps_offline_flow(api, monkeypatch):
+    """赊账补收以前会被拒绝，也不能在补收时重新启动一次交付。"""
+    queued = []
+    monkeypatch.setattr("app.api.finance_routes.run_auto_procure_in_background", queued.append)
     customer_headers = login(api, "customer_a", CUSTOMER_PASSWORD)
     admin_headers = login(api, "admin", ADMIN_PASSWORD)
     order = create_order(api, customer_headers, "contact_manager")
     assert order["status"] == "pending_confirm"
     assert order["payment_status"] == "unpaid"
 
-    confirm = api.post(f"/api/admin/orders/{order['id']}/confirm", headers=admin_headers)
-    assert confirm.status_code == 200, confirm.text
-    delivered = api.post(f"/api/admin/orders/{order['id']}/deliver", json=delivery_payload(api),
-                         headers=admin_headers)
+    assert api.post(f"/api/admin/orders/{order['id']}/confirm", headers=admin_headers).status_code == 409
+    prefix = f"/api/admin/finance/orders/{order['id']}"
+    approve = {"reason": "合同约定月结", "amount_cents": 10000}
+    # 不能批准旧页面中已下架或金额变化的订单。
+    assert api.post(prefix + "/approve-credit", json={**approve, "amount_cents": 9900}, headers=admin_headers).status_code == 409
+    product = api.db.get(Product, order["product_id"])
+    product.is_active = False
+    api.db.commit()
+    assert api.post(prefix + "/approve-credit", json=approve, headers=admin_headers).status_code == 409
+    assert queued == []
+    product.is_active = True
+    api.db.commit()
+    assert api.post(prefix + "/approve-credit", json=approve, headers=admin_headers).status_code == 200
+    assert api.post(prefix + "/approve-credit", json=approve, headers=admin_headers).status_code == 409
+    delivered = api.post(f"/api/admin/orders/{order['id']}/deliver", json=delivery_payload(api), headers=admin_headers)
     assert delivered.status_code == 200, delivered.text
+    assert api.db.scalar(select(SalesCommissionEntry)) is None
+    assert api.db.get(Order, order["id"]).payment_status == "credit_approved"
+    assert api.get("/api/admin/orders?status=credit_approved", headers=admin_headers).json()["total"] == 1
+    receipt = {"confirmed_received": True, "external_reference": "TEST-123", "remark": "合同到账"}
+    assert api.post(prefix + "/offline-payment", json=receipt, headers=admin_headers).status_code == 200
+    assert api.post(prefix + "/offline-payment", json=receipt, headers=admin_headers).status_code == 409
+    api.db.expire_all()
+    assert api.db.get(Order, order["id"]).status == "delivered"
+    assert api.db.get(Order, order["id"]).payment_status == "manually_confirmed"
+    assert api.get("/api/admin/orders?status=credit_approved", headers=admin_headers).json()["total"] == 0
+    assert api.db.scalars(select(PaymentOrder)).one().amount_cents == 10000
+    assert api.db.scalars(select(SalesCommissionEntry)).one().amount_cents == 1500
+    assert queued == [order["id"]]
+
+
+def test_sales_cannot_pay_customer_orders(api, monkeypatch):
+    monkeypatch.setattr("app.api.finance_routes.run_auto_procure_in_background", lambda *_: None)
+    customer = login(api, "customer_a", CUSTOMER_PASSWORD)
+    sales = login(api, "sales_a", SALES_PASSWORD)
+    order = create_order(api, customer, "balance")
+    url = f"/api/wallet/orders/{order['id']}/pay-"
+    payload = {"idempotency_key": str(uuid4())}
+    assert api.post(url + "balance", json=payload, headers=sales).status_code == 403
+    assert api.post(url + "online", json={**payload, "payment_type": "alipay"}, headers=sales).status_code == 403
+    assert api.db.scalar(select(PaymentOrder)) is None
+    assert api.db.scalar(select(WalletAccount)).balance_cents == 100000
+    assert api.post(url + "balance", json=payload, headers=customer).status_code == 200
+    assert api.db.scalars(select(SalesCommissionEntry)).one().amount_cents == 1500
 
 
 def test_inbox_messages_can_return_latest_first(api):

@@ -633,7 +633,7 @@ def retry_transit(order_id: int, db: Session = Depends(get_db),
     # 升级单不走采购/交付那套：它只需要给既有线路补一个中转入站
     if order.order_type == "upgrade":
         return _retry_upgrade_transit(db, order, user)
-    if order.status != "pending_transit":
+    if order.status not in {"pending_transit", "partially_delivered"}:
         raise HTTPException(status_code=409, detail="订单不在待配中转状态")
     try:
         created = deliver_pending_transit(db, order, actor=user)

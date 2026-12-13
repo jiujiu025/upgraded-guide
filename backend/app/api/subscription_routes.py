@@ -90,6 +90,6 @@ def node_qr(token: str, line_id: int, db: Session = Depends(get_db)):
     line = db.scalar(select(CustomerLine).where(
         CustomerLine.id == line_id, CustomerLine.customer_id == customer.id,
     ))
-    if line is None or not line.node_link:
+    if line is None or line.status != "active" or line.expires_at <= _utcnow() or not line.node_link:
         return Response(status_code=404)
     return Response(qr_svg_bytes(line.node_link, scale=5), media_type="image/svg+xml")

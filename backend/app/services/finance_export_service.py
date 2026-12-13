@@ -25,12 +25,13 @@ from typing import Any
 
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
+from app.services.refund_service import RefundEvent
 
 from app.core.timeutil import (
     local_date_of, local_day_range_utc, local_month_of, local_stamp, month_keys,
 )
 from app.models import (
-    Customer, Order, PaymentOrder, PaymentRefund, SalesCommissionEntry, User,
+    Customer, Order, PaymentOrder, SalesCommissionEntry, User,
     WalletAccount, WalletTransaction,
 )
 from app.models.base import utcnow
@@ -255,17 +256,21 @@ def _order_rows(db: Session, start_utc, end_utc) -> Iterator[list[Any]]:
 
 
 def _payment_rows(db: Session, start_utc, end_utc) -> Iterator[list[Any]]:
+    # 一笔支付可先退未交付部分再退余款；导出仍然一笔支付一行。
+    refunds = select(RefundEvent.payment_order_id, func.sum(RefundEvent.amount_cents).label("amount"),
+                     func.max(RefundEvent.created_at).label("last_at")).where(
+        RefundEvent.status == "completed").group_by(RefundEvent.payment_order_id).subquery()
     stmt = (
-        select(PaymentOrder, User.display_name, Order.order_no, PaymentRefund)
+        select(PaymentOrder, User.display_name, Order.order_no, refunds.c.amount, refunds.c.last_at)
         .outerjoin(User, User.id == PaymentOrder.user_id)
         .outerjoin(Order, Order.id == PaymentOrder.order_id)
-        .outerjoin(PaymentRefund, PaymentRefund.payment_order_id == PaymentOrder.id)
+        .outerjoin(refunds, refunds.c.payment_order_id == PaymentOrder.id)
         .where(PaymentOrder.paid_at >= start_utc, PaymentOrder.paid_at < end_utc,
                PaymentOrder.status.in_(("paid", "refunded")))
         .order_by(PaymentOrder.paid_at, PaymentOrder.id)
         .execution_options(yield_per=500)
     )
-    for payment, account, order_no, refund in db.execute(stmt):
+    for payment, account, order_no, refund_amount, last_refund_at in db.execute(stmt):
         yield [
             payment.paid_at,
             payment.out_trade_no,
@@ -274,8 +279,8 @@ def _payment_rows(db: Session, start_utc, end_utc) -> Iterator[list[Any]]:
             _label(PAYMENT_PURPOSE, payment.purpose),
             order_no or "",
             payment.amount_cents,
-            refund.amount_cents if refund and refund.status == "completed" else None,
-            refund.created_at if refund and refund.status == "completed" else None,
+            refund_amount,
+            last_refund_at,
             _label(PAYMENT_CHANNEL, payment.channel),
             _label(PAYMENT_STATE, payment.status),
             payment.created_at,
@@ -335,8 +340,8 @@ def _monthly_rows(db: Session, start_day: date, end_day: date, start_utc, end_ut
     # 退款归属按**退款发生时间**，不是原支付时间：跨月退款要记在退的那个月，
     # 否则上月收入会被追溯改写，对不上已经出过的报表。
     refunds = db.execute(
-        select(PaymentRefund).where(PaymentRefund.created_at >= start_utc, PaymentRefund.created_at < end_utc,
-                                    PaymentRefund.status == "completed")
+        select(RefundEvent).where(RefundEvent.created_at >= start_utc, RefundEvent.created_at < end_utc,
+                                  RefundEvent.status == "completed")
     ).scalars().all()
     channel_of = {item.id: item.channel for item in payments}
     pending_ids = [item.payment_order_id for item in refunds if item.payment_order_id not in channel_of]

@@ -192,6 +192,40 @@ def test_retry_transit_delivers_configured_line(api):
     assert provision.line_id == line.id
 
 
+@pytest.mark.parametrize("matches", [True, False])
+def test_refund_stop_verifies_exclusive_inbound_and_checks_result(api, monkeypatch, matches):
+    """面板编号可能已复用，不能只靠编号停用。"""
+    from app.services import transit_service
+    client, db, order = api
+    headers = login(client)
+    client.post("/api/admin/transit/vps", json=VPS_PAYLOAD, headers=headers)
+    vps = db.scalar(select(TransitVps))
+    item = TransitProvision(order_id=order.id, line_id=123, line_index=1, transit_vps_id=vps.id,
+                            inbound_id=7, inbound_port=52000, uuid="expected", status="configured")
+    db.add(item)
+    db.commit()
+    writes = []
+
+    class Panel:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def get_inbound(self, inbound_id):
+            return {"id": inbound_id, "port": 52000, "enable": not writes,
+                    "settings": json.dumps({"clients": [{"id": "expected" if matches else "different"}]})}
+
+        def update_inbound(self, inbound_id, payload):
+            writes.append((inbound_id, payload["enable"]))
+
+    monkeypatch.setattr(transit_service, "XuiClient", lambda *a, **k: Panel())
+    assert transit_service.stop_line_transit(db, 123) is matches
+    assert writes == ([(7, False)] if matches else [])
+    assert item.status == ("stopped" if matches else "stop_pending")
+
+
 def test_retry_only_for_pending_transit(api):
     client, db, order = api
     headers = login(client)

@@ -20,13 +20,19 @@ from sqlalchemy.orm import Session
 from app.models import Order, PaymentOrder, WalletTransaction
 from app.tasks.notify import notify_admins
 
-PAID_OR_LATER = ("paid", "processing", "completed", "refunded")
+PAID_OR_LATER = ("paid", "processing", "completed", "refunded", "pending_delivery", "pending_transit",
+                 "partially_delivered", "delivered", "partially_refunded", "renewal_pending", "renewal_exception")
 MANUAL_REVIEW_ALERT_HOURS = 24
 MAX_BATCH = 500
 
 
 def reconcile_payments(db: Session, *, now: datetime, grace_minutes: int, limit: int = MAX_BATCH) -> dict:
     cutoff = now - timedelta(minutes=grace_minutes)
+    # 后台任务中断时仅移交查单，不因没有回包重新发起续费。
+    from app.services.renewal_service import _exception
+    for order in db.scalars(select(Order).where(Order.status == "renewal_pending",
+            Order.confirmed_at < now - timedelta(minutes=15)).limit(limit).with_for_update(skip_locked=True)):
+        _exception(db, order, "续费长时间未收到确认")
     stale = db.scalars(
         select(PaymentOrder)
         .where(
@@ -90,6 +96,9 @@ def reconcile_payments(db: Session, *, now: datetime, grace_minutes: int, limit:
         "expired_payment_orders": len(stale),
         "missing_wallet_credit": int(missing_wallet_credit),
         "order_not_advanced": int(order_not_advanced),
+        "outstanding_credit": db.scalar(select(func.count(Order.id)).where(Order.payment_status == "credit_approved")),
+        "delivery_backlog": db.scalar(select(func.count(Order.id)).where(
+            Order.status.in_(("pending_delivery", "pending_transit", "partially_delivered")))),
         "manual_review_backlog": int(manual_review_backlog),
         "admins_notified": notified,
     }

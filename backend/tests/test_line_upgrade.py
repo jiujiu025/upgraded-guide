@@ -9,7 +9,7 @@
 1. 差价算对（美国 30 天：95 − 60 = 35；90 天：35×3 = 105）；
 2. 同类型、降级都要拒绝；
 3. 收款后线路换产品但 expires_at 不动；
-4. 目标需要中转时线路进 pending_transit，不假装已开通。
+4. 目标需要中转时订单进 pending_transit，原线路保持可用。
 """
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
@@ -67,7 +67,10 @@ def api():
     db.add(node)
     db.flush()
     expires = datetime.now(timezone.utc).replace(tzinfo=None) + timedelta(days=20)
-    line = CustomerLine(customer_id=customer.id, node_id=node.id, product_id=residential.id,
+    purchase = Order(order_no="ORD-BASE", customer_id=customer.id, product_id=residential.id, amount=60, status="delivered")
+    db.add(purchase)
+    db.flush()
+    line = CustomerLine(customer_id=customer.id, node_id=node.id, product_id=residential.id, order_id=purchase.id,
                         static_ip="10.0.0.9", started_at=datetime.utcnow(),
                         expires_at=expires, status="active")
     db.add(line)
@@ -114,6 +117,31 @@ def test_upgrade_charges_only_the_difference(api):
     assert body["renewal_line_id"] == api["line"].id
 
 
+def test_online_upgrade_paid_after_line_changed_keeps_payment_for_review(api):
+    """回调前线路失效时保留到账单据，不切权益、不丢凭证，也不能再付。"""
+    from app.api.finance_routes import _record_paid_order
+    from app.models import Notification, PaymentOrder
+    from app.services.order_service import active_payment_order
+    from app.services.payment_gateway import new_payment_order_values
+
+    db, line = api["db"], api["line"]
+    result = upgrade(api, payment_method="online")
+    assert result.status_code == 201, result.text
+    order = db.get(Order, result.json()["id"])
+    customer = db.get(Customer, order.customer_id)
+    payment = PaymentOrder(**new_payment_order_values(customer.user_id, "order_payment", 3500, "online", order.id, None))
+    payment.status, payment.platform_trade_no = "paid", "TEST-TRADE"
+    payment.idempotency_key = "late-upgrade"
+    db.add(payment)
+    line.status = "expired"
+    db.flush()
+    assert _record_paid_order(db, payment, customer, None) == "manual_review"
+    db.commit()
+    assert active_payment_order(db, order.id).platform_trade_no == "TEST-TRADE"
+    assert line.status == "expired" and line.product_id == order.previous_product_id
+    assert not order.renewal_completed_at and db.scalar(select(Notification.id).where(Notification.category == "finance"))
+
+
 def test_upgrade_to_live_costs_more(api):
     response = upgrade(api, "live_stream_pc")
     assert response.status_code == 201, response.text
@@ -137,26 +165,37 @@ def test_downgrade_rejected(api):
     assert "单价更高" in response.text
 
 
-def test_confirm_switches_product_and_keeps_expiry(api):
+def test_original_period_applies_to_quote_and_order(api):
+    db = api["db"]
+    db.get(Order, api["line"].order_id).billing_days = 90
+    db.commit()
+    preview = api["client"].get(f"/api/admin/lines/{api['line'].id}/upgrade-options", headers=api["headers"]).json()
+    assert next(row["diff"] for row in preview["options"] if row["category"] == "social_media") == 105
+    created = upgrade(api, "social_media").json()
+    assert (created["billing_days"], created["total_amount"]) == (90, 105)
+
+
+def test_confirm_waits_for_transit_and_keeps_expiry(api):
     db = api["db"]
     line = db.get(CustomerLine, api["line"].id)
     expires_before = line.expires_at
 
     created = upgrade(api, "social_media").json()
-    response = api["client"].post(f"/api/admin/orders/{created['id']}/confirm",
-                                  headers=api["headers"])
+    assert api["client"].post(f"/api/admin/orders/{created['id']}/confirm", headers=api["headers"]).status_code == 409
+    response = api["client"].post(f"/api/admin/finance/orders/{created['id']}/offline-payment", headers=api["headers"],
+                                  json={"confirmed_received": True, "external_reference": "TEST-01", "remark": "升级到账"})
     assert response.status_code == 200, response.text
 
     db.expire_all()
     line = db.get(CustomerLine, api["line"].id)
-    assert line.product_id == api["products"]["social_media"].id
+    assert line.product_id == api["products"]["static_residential"].id
     # 到期时间必须一模一样，升级不重新计时
     assert line.expires_at == expires_before
-    # 社媒需要中转，没配好之前不能标成已开通
-    assert line.status == "pending_transit"
+    assert line.status == "active"
 
     order = db.get(Order, created["id"])
-    assert order.status == "completed"
+    assert order.status == "pending_transit"
+    assert order.renewal_completed_at is None
     assert order.payment_status == "manually_confirmed"
 
 
@@ -203,15 +242,17 @@ def test_refund_rolls_back_product_line(api):
     db = api["db"]
     expires_before = db.get(CustomerLine, api["line"].id).expires_at
     created = upgrade(api, "social_media").json()
-    assert api["client"].post(f"/api/admin/orders/{created['id']}/confirm",
-                              headers=api["headers"]).status_code == 200
+    assert api["client"].post(f"/api/admin/finance/orders/{created['id']}/offline-payment", headers=api["headers"],
+                              json={"confirmed_received": True, "external_reference": "TEST-01", "remark": "升级到账"}).status_code == 200
 
     db.expire_all()
     line = db.get(CustomerLine, api["line"].id)
-    assert line.product_id == api["products"]["social_media"].id
-    assert line.status == "pending_transit"
-
     order = db.get(Order, created["id"])
+    # 模拟中转已经成功后发生退款；待配期间原产品本来就不应变化。
+    assert line.product_id == order.previous_product_id
+    line.product_id = order.product_id
+    order.status = "completed"
+    db.flush()
     restored = rollback_upgrade(db, order)
     db.commit()
     assert restored is not None

@@ -92,6 +92,8 @@ def paid_order(client: TestClient) -> int:
     }, headers=customer_headers)
     assert order.status_code == 200, order.text
     order_id = order.json()["id"]
+    assert client.post(f"/api/admin/finance/orders/{order_id}/offline-payment", headers=admin_headers,
+                       json={"confirmed_received": True, "external_reference": "TEST-01", "remark": "实际到账"}).status_code == 200
     assert client.post(f"/api/admin/orders/{order_id}/confirm", headers=admin_headers).status_code == 200
     return order_id
 

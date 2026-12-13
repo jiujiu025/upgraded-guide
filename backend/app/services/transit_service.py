@@ -618,6 +618,77 @@ def _mark_failure(db: Session, provision: TransitProvision, exc: XuiError) -> No
     db.flush()
 
 
+def stop_line_transit(db: Session, line_id: int) -> bool:
+    """旧订阅移除后，已导出的连接还可能有效。仅停用能核实为该线路独占的入站。"""
+    records = db.scalars(select(TransitProvision).where(TransitProvision.line_id == line_id,
+        TransitProvision.inbound_id.is_not(None)).with_for_update()).all()
+    if not records:
+        return False
+    for record in records:
+        if record.status == "stopped":
+            continue
+        try:
+            vps = db.scalar(select(TransitVps).where(TransitVps.id == record.transit_vps_id).with_for_update())
+            if not vps or not record.uuid or not record.inbound_port:
+                raise ValueError("入站归属资料不完整")
+            password, token = panel_credentials(db, vps)
+            with XuiClient(vps.base_url, username=vps.username, password=password, api_token=token) as client:
+                current = client.get_inbound(record.inbound_id) or {}
+                clients = loads_field(current.get("settings")).get("clients", [])
+                if (current.get("id") != record.inbound_id or current.get("port") != record.inbound_port
+                        or len(clients) != 1 or clients[0].get("id") != record.uuid):
+                    raise ValueError("入站与原交付快照不匹配")
+                if current.get("enable") is not False:
+                    client.update_inbound(record.inbound_id, {**current, "enable": False})
+                    confirmed = client.get_inbound(record.inbound_id) or {}
+                    if confirmed.get("enable") is not False or confirmed.get("id") != record.inbound_id:
+                        raise ValueError("未确认入站停用")
+            record.status = "stopped"
+            record.error_code = None
+        except Exception as exc:
+            record.status = "stop_pending"
+            record.error_code = "STOP_UNCONFIRMED"
+            write_log(db, "error", "transit", "stop_unconfirmed", f"线路 #{line_id} 停用待核查：{type(exc).__name__}",
+                      order_id=record.order_id, line_id=line_id)
+    return all(record.status == "stopped" for record in records)
+
+
+def stop_refunded_lines(order_id: int) -> None:
+    from app.db import SessionLocal
+    from app.models import CustomerLine, Order
+    from app.services.audit_service import write_audit
+    with SessionLocal() as db:
+        line_ids = db.scalars(select(CustomerLine.id).join(Order, CustomerLine.order_id == Order.id).where(
+            Order.id == order_id, Order.status == "refunded", CustomerLine.status == "disabled",
+            Order.customer_id == CustomerLine.customer_id)).all()
+        for line_id in line_ids:
+            line = db.scalar(select(CustomerLine).where(CustomerLine.id == line_id,
+                CustomerLine.order_id == order_id, CustomerLine.status == "disabled").with_for_update())
+            if line:
+                confirmed = stop_line_transit(db, line.id)
+                write_audit(db, None, "refund_stop", "customer_line", line.id,
+                            "中转已确认停用" if confirmed else "外部连接停用待人工核查")
+            db.commit()
+
+
+def prepare_transit(db: Session, order, accounts: list) -> None:
+    # 先落齐所有序号，选机或第一个面板失败时，后面的出口也有恢复依据。
+    existing = {r.line_index: r for r in db.scalars(select(TransitProvision).where(TransitProvision.order_id == order.id))}
+    for index, account in enumerate(accounts, 1):
+        record = existing.get(index)
+        if not record:
+            record = TransitProvision(order_id=order.id, line_index=index, status="pending")
+            db.add(record)
+        host = getattr(account, "ip", None) or getattr(account, "host", "")
+        if record.exit_ip and record.exit_ip != host:
+            raise TransitNotConfigured("原出口与采购快照不一致，请人工核对")
+        record.exit_ip = host
+        _remember_exit_credentials(record, order_id=order.id, index=index, host=host,
+                                   port=getattr(account, "port", None), username=getattr(account, "username", None),
+                                   password=getattr(account, "password", None))
+    db.flush()
+
+
 def provision_transit(
     db: Session,
     *,
@@ -637,6 +708,7 @@ def provision_transit(
     if not accounts:
         raise TransitNotConfigured("没有需要配置中转的住宅 IP")
 
+    prepare_transit(db, order, accounts)
     route = route_for_country(db, country_code)
     if route is None:
         raise TransitNotConfigured(f"{country_code} 没有配置中转区域，请先在后台补国家映射")
@@ -715,18 +787,56 @@ def provision_transit(
     return endpoints
 
 
+def restore_purchase_transit(db: Session, order) -> bool:
+    """旧订单可能在建中转记录前失败，只按完整的原采购快照恢复出口顺序。"""
+    from app.models import IpAsset, Procurement
+    from app.services.ip_pool_service import decrypt_credentials
+    if order.order_type != "purchase" or order.status not in {"pending_transit", "partially_delivered"}:
+        return False
+    purchase = db.scalar(select(Procurement).where(Procurement.order_id == order.id, Procurement.line_index == 0))
+    if not purchase or not purchase.external_order_no:
+        return False
+    try:
+        rows = json.loads(purchase.response_payload or "[]")
+    except ValueError:
+        return False
+    if not isinstance(rows, list) or len(rows) != order.quantity:
+        return False
+    accounts = []
+    seen = set()
+    for row in rows:
+        if not isinstance(row, dict) or not row.get("ip") or not row.get("port"):
+            return False
+        asset = db.scalar(select(IpAsset).where(IpAsset.procurement_id == purchase.id,
+            IpAsset.source_ref == purchase.external_order_no, IpAsset.ip == row["ip"], IpAsset.port == row["port"]).with_for_update())
+        if (not asset or asset.id in seen or asset.order_id not in {None, order.id}
+                or asset.customer_id not in {None, order.customer_id} or asset.status not in {"reserved", "in_use", "idle"}
+                or (asset.expires_at and asset.expires_at <= utcnow())):
+            return False
+        creds = decrypt_credentials(asset)
+        if not creds.get("username") or not creds.get("password"):
+            return False
+        seen.add(asset.id)
+        accounts.append(SimpleNamespace(ip=asset.ip, port=asset.port, username=creds.get("username"), password=creds.get("password")))
+    prepare_transit(db, order, accounts)
+    return True
+
+
 def retry_provision(db: Session, *, order) -> list[TransitEndpoint]:
     """给已采购但卡在待配中转的订单补做中转。
 
     走的是同一个 ``provision_transit``：已 configured 的记录直接返回原链接，
     inbound_created 的记录只补出站与路由，不会重复建入站。
     """
+    restore_purchase_transit(db, order)
     records = db.scalars(
         select(TransitProvision).where(TransitProvision.order_id == order.id)
         .order_by(TransitProvision.line_index)
     ).all()
     if not records:
         raise TransitNotConfigured("该订单没有中转记录，请先完成采购")
+    if [record.line_index for record in records] != list(range(1, order.quantity + 1)):
+        raise TransitNotConfigured("中转记录数量或序号不完整，请核对原采购结果，禁止重复采购")
 
     region = db.get(Region, order.region_id) if order.region_id else None
     if region is None or not region.country_code:
@@ -749,7 +859,7 @@ def upgrade_transit_account(db: Session, *, order, line) -> "SimpleNamespace | N
 
     升级不会再买 IP，所以只能"复用已有的"：
     1. 这条线以前走过中转 → 中转记录里加密存着的出口账密；
-    2. 否则从采购记录里找同一个 line_id 的那条；
+    2. 否则从 IP 台账里找同一个 line_id 的那条；
     3. 都没有但线路有 static_ip → 只有 IP 没有账密，中转出站会连不上，
        交给调用方决定（通常意味着历史上是纯住宅直连，需要人工给账密）。
     """
@@ -765,26 +875,25 @@ def upgrade_transit_account(db: Session, *, order, line) -> "SimpleNamespace | N
     else:
         account = None
     if account is None:
-        from app.models import Procurement
+        from app.models import IpAsset
+        from app.services.ip_pool_service import decrypt_credentials
 
-        for record in db.scalars(
-            select(Procurement).where(Procurement.order_id == order.id)
-        ).all():
-            if (record.line_id or None) != line.id:
-                continue
-            account = _account_from_record(
-                SimpleNamespace(encrypted_exit_credentials=record.encrypted_exit_credentials,
-                                line_index=record.line_index or 0),
-                order_id=order.id,
-            )
-            if account is not None:
-                break
+        # 升级单本身没有采购记录。多条同单时必须按原线路定位，不能取第一条出口。
+        assets = db.scalars(select(IpAsset).where(
+            IpAsset.line_id == line.id, IpAsset.customer_id == line.customer_id,
+            IpAsset.ip == line.static_ip, IpAsset.status == "in_use",
+        )).all()
+        if len(assets) == 1:
+            asset = assets[0]
+            credentials = decrypt_credentials(asset)
+            if credentials:
+                account = SimpleNamespace(ip=asset.ip, host=asset.ip, port=asset.port,
+                                          username=credentials.get("username"), password=credentials.get("password"),
+                                          expires_at=asset.expires_at)
     if account is None:
         return None
     if line.static_ip and line.static_ip != account.ip:
-        # 以线路上的固定 IP 为准：客户买的、也一直在用的就是这个出口
-        account = SimpleNamespace(ip=line.static_ip, host=line.static_ip, port=account.port,
-                                  username=account.username, password=account.password, expires_at=None)
+        return None
     return account
 
 
@@ -797,6 +906,10 @@ def upgrade_endpoint_ready(db: Session, *, order, line_id: int) -> TransitEndpoi
     ))
     if provision is None or not provision.node_link:
         return None
+    return configured_endpoint(db, provision)
+
+
+def configured_endpoint(db: Session, provision: TransitProvision) -> TransitEndpoint:
     vps = db.get(TransitVps, provision.transit_vps_id) if provision.transit_vps_id else None
     return TransitEndpoint(
         server=vps.connect_host if vps else "", port=provision.inbound_port or 0,
@@ -852,6 +965,7 @@ def attach_upgrade_transit(db: Session, *, order, line) -> TransitEndpoint | Non
     line.node_id = _node_for_endpoint(db, endpoint, region.id).id
     if endpoint.link:
         line.node_link = endpoint.link
+        line.node_qr_data = endpoint.link
     # 这里原本有一行 ``line.remark = endpoint.remark``。CustomerLine 上没有 remark 列，
     # SQLAlchemy 对未映射属性的赋值只会写进对象 __dict__，flush 时不落库也不报错，
     # 是一行纯粹的无效代码（已实测确认，不是故障点，别当成"升级卡待配中转"的原因）。

@@ -15,6 +15,7 @@
 """
 from __future__ import annotations
 
+from datetime import datetime
 from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query
@@ -24,8 +25,10 @@ from sqlalchemy.orm import Session
 
 from app.api.deps import require_roles
 from app.db import get_db
-from app.models import Customer, IpAsset, IpForward, TransitVps, User
+from app.models import Customer, CustomerLine, IpAsset, IpForward, TransitVps, User
+from app.models.base import utcnow
 from app.services import ip_forward_service
+from app.services.audit_service import write_audit
 from app.services.ip_pool_service import (
     IpPoolError,
     MANUAL_IP_TYPES,
@@ -182,10 +185,10 @@ def set_asset_note_color(
 @router.post("/assets/{asset_id}/disable")
 def disable_asset(asset_id: int, db: Session = Depends(get_db), user: User = Admin):
     """停用一个 IP：不再出现在分配候选里，但不删记录（历史线路要能反查）。"""
-    asset = db.get(IpAsset, asset_id)
+    asset = db.scalar(select(IpAsset).where(IpAsset.id == asset_id).with_for_update())
     if asset is None:
         raise HTTPException(status_code=404, detail="IP 不存在")
-    if asset.status == "in_use":
+    if asset.status not in {"idle", "disabled"}:
         raise HTTPException(status_code=409, detail="该 IP 正在使用中，请先从客户线路释放")
     asset.status = "disabled"
     write_log(db, "info", "ip_pool", "asset_disabled",
@@ -196,10 +199,12 @@ def disable_asset(asset_id: int, db: Session = Depends(get_db), user: User = Adm
 
 @router.post("/assets/{asset_id}/enable")
 def enable_asset(asset_id: int, db: Session = Depends(get_db), user: User = Admin):
-    asset = db.get(IpAsset, asset_id)
+    asset = db.scalar(select(IpAsset).where(IpAsset.id == asset_id).with_for_update())
     if asset is None:
         raise HTTPException(status_code=404, detail="IP 不存在")
-    if asset.status != "disabled":
+    if asset.expires_at and asset.expires_at <= utcnow():
+        raise HTTPException(409, "资源已经过期，请先核对上游有效期")
+    if asset.status != "disabled" or asset.customer_id or asset.line_id:
         raise HTTPException(status_code=409, detail="只有已停用的 IP 可以启用")
     asset.status = "idle"
     write_log(db, "info", "ip_pool", "asset_enabled",
@@ -211,11 +216,18 @@ def enable_asset(asset_id: int, db: Session = Depends(get_db), user: User = Admi
 @router.post("/assets/{asset_id}/assign")
 def assign_asset(asset_id: int, payload: AssignIn, db: Session = Depends(get_db), user: User = Admin):
     """把池里的 IP 分配给客户（不改线路，只标台账；线路本身走交付流程）。"""
-    asset = db.get(IpAsset, asset_id)
+    # 与退款保持相同的锁顺序，避免退款扫描结束后又挂上一条已停用的线路。
+    if payload.line_id is not None and not db.scalar(select(CustomerLine.id).where(
+            CustomerLine.id == payload.line_id, CustomerLine.customer_id == payload.customer_id,
+            CustomerLine.status == "active", CustomerLine.expires_at > utcnow()).with_for_update()):
+        raise HTTPException(409, "目标线路与客户不匹配或已失效")
+    asset = db.scalar(select(IpAsset).where(IpAsset.id == asset_id).with_for_update()
+                      .execution_options(populate_existing=True))
     if asset is None:
         raise HTTPException(status_code=404, detail="IP 不存在")
-    if asset.status == "in_use":
-        raise HTTPException(status_code=409, detail="该 IP 已在使用中")
+    if (asset.status != "idle" or asset.customer_id or asset.line_id or
+            (asset.expires_at and asset.expires_at <= utcnow())):
+        raise HTTPException(status_code=409, detail="该 IP 当前不可分配")
     customer = db.get(Customer, payload.customer_id)
     if customer is None or customer.is_deleted:
         raise HTTPException(status_code=404, detail="客户不存在")
@@ -228,16 +240,34 @@ def assign_asset(asset_id: int, payload: AssignIn, db: Session = Depends(get_db)
 
 
 @router.post("/assets/{asset_id}/release")
-def release_asset(asset_id: int, db: Session = Depends(get_db), user: User = Admin):
-    asset = db.get(IpAsset, asset_id)
+def release_asset(asset_id: int, db: Session = Depends(get_db), user: User = Admin,
+                  confirmed_stopped: bool = False, expected_updated_at: datetime | None = None):
+    asset = db.scalar(select(IpAsset).where(IpAsset.id == asset_id).with_for_update()
+                      .execution_options(populate_existing=True))
     if asset is None:
         raise HTTPException(status_code=404, detail="IP 不存在")
-    asset.status = "idle"
+    pending = asset.status in {"refund_hold", "release_check"}
+    if (expected_updated_at is not None and expected_updated_at != asset.updated_at) or (confirmed_stopped and not pending):
+        raise HTTPException(409, "资源状态已变化，请刷新后重新核对")
+    if not pending and asset.status != "in_use":
+        raise HTTPException(409, "当前资源不可释放")
+    if pending and not confirmed_stopped:
+        raise HTTPException(409, "请先核实上游及原连接均已停用")
+    line_id = asset.line_id or (asset.last_line_id if pending else None)
+    if line_id and db.scalar(select(CustomerLine.id).where(CustomerLine.id == line_id,
+            CustomerLine.status == "active", CustomerLine.expires_at > utcnow())):
+        raise HTTPException(409, "客户线路仍在使用，不能释放")
+    result = "disabled" if asset.expires_at and asset.expires_at <= utcnow() else "idle"
+    write_audit(db, user, "ip_asset_release", "ip_asset", asset.id,
+                f"原状态={asset.status}; 订单={asset.order_id}; 线路={line_id}; 客户={asset.customer_id}; "
+                f"已核实上游及原连接停用={'是' if confirmed_stopped else '不适用'}; 结果={result}")
+    asset.last_line_id = asset.line_id or asset.last_line_id
+    asset.status = result
     asset.customer_id = None
     asset.order_id = None
     asset.line_id = None
     write_log(db, "info", "ip_pool", "asset_released",
-              f"IP {asset.ip}:{asset.port} 已释放回池", actor=user)
+              f"IP {asset.ip}:{asset.port} {'已过期，保持停用' if result == 'disabled' else '已释放回池'}", actor=user)
     db.commit()
     return {"status": asset.status}
 

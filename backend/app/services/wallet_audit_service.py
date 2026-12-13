@@ -34,7 +34,8 @@ from decimal import Decimal
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from app.models import Customer, PaymentOrder, PaymentRefund, WalletAccount, WalletTransaction
+from app.models import Customer, PaymentOrder, WalletAccount, WalletTransaction
+from app.services.refund_service import RefundEvent
 
 # 支付单在这些状态下应当能在钱包里找到对应流水
 _WALLET_BACKED_PAYMENT_STATUSES = ("paid", "refunded")
@@ -209,7 +210,9 @@ def _check_payment_linkage(db: Session, report: AuditReport, detail_limit: int) 
 
 
 def _check_refund_linkage(db: Session, report: AuditReport, detail_limit: int) -> None:
-    refunds = db.scalars(select(PaymentRefund).where(PaymentRefund.channel == "balance")).all()
+    refunds = db.execute(select(RefundEvent.payment_order_id, func.min(RefundEvent.id).label("id"),
+                                func.sum(RefundEvent.amount_cents).label("amount_cents"))
+                         .where(RefundEvent.channel == "balance").group_by(RefundEvent.payment_order_id)).all()
     if not refunds:
         report.stats["missing_refund_transaction"] = 0
         return

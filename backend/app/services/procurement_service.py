@@ -32,6 +32,7 @@ from app.models import (
     Product,
     Region,
     Supplier,
+    TransitProvision,
 )
 from app.services.audit_service import write_audit
 from app.services.log_service import write_log
@@ -45,7 +46,7 @@ from app.services.transit_service import (
     provision_transit,
     requires_transit,
 )
-from app.suppliers.base import SupplierError
+from app.suppliers.base import SupplierBusinessError, SupplierError
 from app.suppliers.factory import build_readonly_adapter
 from app.suppliers.global_proxy import DAYS_TIMELEN
 
@@ -137,8 +138,8 @@ def _link_provision(db: Session, order_id: int, line_index: int, line_id: int) -
 
 
 def _fail(db: Session, record: Procurement, code: str, message: str, customer: Customer | None,
-          order: Order) -> Procurement:
-    record.status = "failed"
+          order: Order, *, uncertain: bool = False) -> Procurement:
+    record.status = "manual" if uncertain else "failed"
     record.error_code = code
     record.error_message = message[:500]
     # 系统动作也要留痕：失败原因必须能在审计里查到，不能只躺在 procurements 表里
@@ -164,7 +165,7 @@ def _await_transit(db: Session, *, order: Order, record: Procurement, customer: 
     IP 已经买了（钱已扣），标 failed 会诱导人工重试，重试就是再买一次。
     这里同时把上游单号写进审计，出问题时能凭单号去上游对账。
     """
-    order.status = "pending_transit"
+    order.status = "partially_delivered" if order.delivered_quantity else "pending_transit"
     order.confirmed_at = order.confirmed_at or now
     record.status = "awaiting_transit"
     record.error_code = code or getattr(exc, "code", "TRANSIT_NOT_READY")
@@ -180,7 +181,7 @@ def _await_transit(db: Session, *, order: Order, record: Procurement, customer: 
     if customer is not None:
         notify_order_parties(
             db, customer, order, "线路正在配置中转",
-            f"订单 {order.order_no} 的住宅 IP 已就绪，正在配置专线中转，配置完成后即可使用。",
+            f"订单 {order.order_no} 已交付 {order.delivered_quantity}/{order.quantity} 条，剩余线路待配置。",
             "procurement",
         )
         db.commit()
@@ -208,7 +209,23 @@ def _create_customer_lines(
     token = issue_token(customer.id) if customer else None
     subscription = f"{public_base}/api/sub/{token}" if public_base and token else None
     created: list[int] = []
-    for index, account in enumerate(accounts, start=1):
+    for position, account in enumerate(accounts):
+        index = getattr(account, "line_index", position + 1)
+        endpoint = endpoints[position] if endpoints else None
+        static_ip = endpoint.exit_ip if endpoint else account.ip
+        asset = db.scalar(select(IpAsset).where(
+            IpAsset.ip == static_ip, IpAsset.port == int(getattr(account, "port", 0) or 0),
+        ).with_for_update())
+        if (not asset or asset.line_id or asset.status not in {"idle", "reserved"}
+                or asset.order_id not in {None, order.id} or asset.customer_id not in {None, order.customer_id}
+                or asset.source != "supplier" or asset.source_ref != upstream_order_no
+                or not account.port or not account.username or not account.password
+                or (endpoint is not None and not endpoint.link)):
+            write_log(db, "warning", "ip_pool", "asset_unverified",
+                      f"订单 {order.order_no} 第 {index} 条出口或凭据无法核实，暂不交付", order_id=order.id)
+            continue
+        if account.expires_at and account.expires_at <= now:
+            continue
         if not claim_delivery_slot(db, order.id, now):
             # 占位失败说明数量已满或订单不在可交付状态——这是"多发了一条"的最后一道闸，
             # 必须留痕，否则客户会收到比订单更少的线路而没人知道为什么。
@@ -220,11 +237,10 @@ def _create_customer_lines(
         db.expire(order)
         db.refresh(order)
         expires_at = account.expires_at or (now + timedelta(days=order.billing_days))
-        endpoint = endpoints[index - 1] if index <= len(endpoints) else None
         if endpoint is not None:
             # 社媒/直播交付的是**中转入口**，不是住宅 IP 本身：
             # 客户连 vless，出口才是刚买的住宅 IP，所以 static_ip 写出口而不是入口。
-            link = endpoint.link or _build_node_link(account, region.name, index, len(accounts))
+            link = endpoint.link
             node = _ensure_placeholder_node(
                 db, server=endpoint.server, port=endpoint.port, protocol=endpoint.protocol,
                 region_id=region.id, name=endpoint.remark or f"{region.name} 专线 {index}",
@@ -254,22 +270,11 @@ def _create_customer_lines(
             _link_provision(db, order.id, index, line.id)
         if order.delivered_line_id is None:
             order.delivered_line_id = line.id
-        # 台账回填"谁在用"：同一个 IP 在资源池里从此显示为使用中 + 客户名。
-        # 找不到台账（例如入池那一步失败了）不影响交付，只留一条日志。
-        asset = db.scalar(select(IpAsset).where(
-            IpAsset.ip == static_ip, IpAsset.port == int(getattr(account, "port", 0) or 0),
-        ))
-        if asset is not None:
-            asset.status = "in_use"
-            asset.customer_id = order.customer_id
-            asset.order_id = order.id
-            asset.line_id = line.id
-            db.flush()
-        else:
-            write_log(db, "warning", "ip_pool", "asset_not_found",
-                      f"订单 {order.order_no} 第 {index} 条线路的出口 {static_ip} 不在资源池台账里",
-                      detail="线路已正常生成；如需在资源池看到它，请手动补录这条 IP",
-                      order_id=order.id, line_id=line.id)
+        asset.status = "in_use"
+        asset.customer_id = order.customer_id
+        asset.order_id = order.id
+        asset.line_id = line.id
+        db.flush()
         write_log(db, "info", "transit" if endpoint is not None else "procurement",
                   "line_created",
                   f"订单 {order.order_no} 第 {index} 条线路已生成 #{line.id}"
@@ -283,8 +288,7 @@ def _register_assets(db: Session, *, order: Order, record: Procurement, result, 
                      city_name: str | None, product: Product) -> list:
     """把刚买到的 IP 写进资源池台账，返回成功的台账对象（按上游返回顺序）。
 
-    台账是"看得见"的需求，交付是"能用"的需求，两者的失败不能互相拖累：
-    这里任何异常都只记日志、返回已入库的部分，调用方照常用上游账号交付。
+    单条登记失败不影响其余出口，无法核对台账的出口不自动交付。
     """
     from app.services.ip_pool_service import register_supplier_ip
 
@@ -303,8 +307,12 @@ def _register_assets(db: Session, *, order: Order, record: Procurement, result, 
                 order=order,
             )
             if asset is not None:
+                asset.status = "reserved"
+                asset.order_id = order.id
+                asset.customer_id = order.customer_id
+                asset.supplier_account_id = getattr(account, "external_id", None)
                 assets.append(asset)
-        except Exception as exc:  # noqa: BLE001 - 台账失败不能影响已扣款的交付
+        except Exception as exc:  # noqa: BLE001 - 单条入库失败不能影响其他出口
             logger.exception("IP 入池失败 order=%s ip=%s", order.id, account.ip)
             write_log(db, "warning", "ip_pool", "asset_register_failed",
                       f"订单 {order.order_no} 的 IP {account.ip} 未能写入资源池",
@@ -333,9 +341,12 @@ def auto_procure_order(db: Session, order: Order, *, trigger: str = "payment") -
     region = db.get(Region, order.region_id or product.region_id)
     if region is None or not region.country_code:
         return None
-    # 已经买成功过就直接返回，避免重复下单（放在状态检查之前：交付完的订单也要能查到记录）
+    order = db.scalar(select(Order).where(Order.id == order.id).with_for_update().execution_options(populate_existing=True))
+    if order.payment_status not in {"paid", "manually_confirmed", "credit_approved"} or order.refunded_quantity:
+        return None
+    # 只要有上游结果，就不能再以原数量重新采购。
     done = db.scalar(select(Procurement).where(
-        Procurement.order_id == order.id, Procurement.status == "succeeded",
+        Procurement.order_id == order.id, Procurement.status.in_(("succeeded", "awaiting_transit", "manual", "pending")),
     ))
     if done is not None:
         return done
@@ -343,8 +354,8 @@ def auto_procure_order(db: Session, order: Order, *, trigger: str = "payment") -
     if order.status == "paid":
         order.status = "pending_delivery"
         order.confirmed_at = order.confirmed_at or _utcnow()
-        db.commit()
-    elif order.status not in {"pending_delivery", "partially_delivered"}:
+        db.flush()
+    elif order.status != "pending_delivery" or order.delivered_quantity:
         return None
 
     customer = db.scalar(select(Customer).where(Customer.id == order.customer_id, Customer.is_deleted.is_(False)))
@@ -378,7 +389,7 @@ def auto_procure_order(db: Session, order: Order, *, trigger: str = "payment") -
         Procurement.order_id == order.id, Procurement.line_index == 0,
     ))
     if existing is not None:
-        if existing.status in {"succeeded", "pending"}:
+        if existing.status != "failed" or existing.external_order_no or trigger != "admin":
             return existing
         existing.status = "pending"
         existing.error_code = None
@@ -420,13 +431,17 @@ def auto_procure_order(db: Session, order: Order, *, trigger: str = "payment") -
         payload = getattr(exc, "payload", None)
         if payload:
             record.response_payload = json.dumps(payload, ensure_ascii=False)[:2000]
-        return _fail(db, record, getattr(exc, "code", "SUPPLIER_ERROR"), str(exc), customer, order)
+        result = getattr(exc, "partial_result", None)
+        if not result:
+            return _fail(db, record, getattr(exc, "code", "SUPPLIER_ERROR"), str(exc), customer, order,
+                         uncertain=not isinstance(exc, SupplierBusinessError))
     except Exception as exc:  # noqa: BLE001 - 采购是外部调用，任何异常都要落库转人工
-        return _fail(db, record, "UNEXPECTED", f"{type(exc).__name__}: {exc}", customer, order)
+        return _fail(db, record, "UNEXPECTED", f"{type(exc).__name__}: {exc}", customer, order, uncertain=True)
 
     record.external_order_no = result.order_number
     record.response_payload = json.dumps(
-        [{"ip": account.ip, "port": account.port, "username": account.username,
+        [{"ip": account.ip, "port": account.port, "external_id": getattr(account, "external_id", None),
+          "order_product_buy_id": getattr(account, "order_product_buy_id", None),
           "expires_at": account.expires_at.isoformat() if account.expires_at else None}
          for account in result.accounts], ensure_ascii=False,
     )
@@ -435,9 +450,7 @@ def auto_procure_order(db: Session, order: Order, *, trigger: str = "payment") -
     # 只能去上游后台按 remark（订单号）捞。
     db.commit()
 
-    # 采购到的 IP 先入「IP 资源池」台账：客户买静态住宅和运营专线都走这里，
-    # 采购完就能在后台看到来源/地区/号段/谁在用。入库失败只记日志，不影响交付——
-    # 台账是可见性需求，不能因为台账写不进去就把已经买了的 IP 卡住。
+    # 先保留采购归属，后续交付、退款和续费才有同一份核对依据。
     _register_assets(db, order=order, record=record, result=result, region=region,
                      city_name=request["city"], product=product)
 
@@ -454,6 +467,7 @@ def auto_procure_order(db: Session, order: Order, *, trigger: str = "payment") -
                 country_code=region.country_code, city_name=request["city"],
             )
         except (TransitNotConfigured, TransitProvisionError) as exc:
+            _deliver_configured(db, order, customer, region, result.order_number)
             return _await_transit(db, order=order, record=record, customer=customer,
                                   upstream_no=result.order_number, exc=exc, now=now)
         except Exception as exc:  # noqa: BLE001
@@ -469,7 +483,10 @@ def auto_procure_order(db: Session, order: Order, *, trigger: str = "payment") -
         upstream_order_no=result.order_number,
     )
 
-    record.status = "succeeded"
+    record.status = "succeeded" if order.delivered_quantity == order.quantity else "manual"
+    if record.status == "manual":
+        record.error_code = "PARTIAL_RESULT"
+        record.error_message = "采购数量与交付数量不一致，请核对上游后人工补开或退款"
     record.line_id = created[0] if created else None
     write_audit(db, None, "procure_success", "order", order.id,
                 f"上游单号={result.order_number}; 线路={','.join(str(item) for item in created)}")
@@ -480,15 +497,15 @@ def auto_procure_order(db: Session, order: Order, *, trigger: str = "payment") -
 
     if customer is not None:
         notify_order_parties(
-            db, customer, order, "线路已自动交付",
-            f"订单 {order.order_no} 已自动开通 {len(created)} 条线路，可在「我的线路」查看 IP 与连接信息。",
+            db, customer, order, "线路已自动交付" if record.status == "succeeded" else "订单交付进度",
+            f"订单 {order.order_no} 已开通 {order.delivered_quantity}/{order.quantity} 条线路，可在「我的线路」查看 IP 与连接信息。",
             "delivery",
         )
         db.commit()
     return record
 
 
-def run_auto_procure_in_background(order_id: int) -> None:
+def run_auto_procure_in_background(order_id: int, trigger: str = "payment") -> None:
     """后台执行采购，不阻塞支付响应。
 
     上游下单最慢会卡到超时（默认 10 秒），放在支付请求里会让客户以为付款失败、
@@ -502,12 +519,46 @@ def run_auto_procure_in_background(order_id: int) -> None:
         order = db.get(Order, order_id)
         if order is None:
             return
-        auto_procure_order(db, order, trigger="payment")
+        auto_procure_order(db, order, trigger=trigger)
     except Exception:  # noqa: BLE001 - 后台任务不能把异常抛给调用方
         db.rollback()
         logger.exception("auto procure failed order_id=%s", order_id)
     finally:
         db.close()
+
+
+def _deliver_configured(db, order, customer, region, upstream_no):
+    from app.services.transit_service import _account_from_record, configured_endpoint
+    from app.services.ip_pool_service import register_supplier_ip
+
+    db.flush()
+    records = db.scalars(select(TransitProvision).where(TransitProvision.order_id == order.id,
+        TransitProvision.status == "configured", TransitProvision.line_id.is_(None)).order_by(TransitProvision.line_index)).all()
+    accounts, endpoints = [], []
+    for provision in records:
+        account = _account_from_record(provision, order_id=order.id)
+        if not account or not provision.node_link:
+            continue
+        asset = db.scalar(select(IpAsset).where(IpAsset.ip == account.ip, IpAsset.port == account.port).with_for_update())
+        if not asset:
+            # 老中转记录早于台账。仅凭该订单加密保存的出口恢复，不覆盖同一地址现有归属。
+            source = db.scalar(select(Procurement).where(Procurement.order_id == order.id, Procurement.line_index == 0))
+            asset = register_supplier_ip(db, ip=account.ip, port=account.port, username=account.username,
+                password=account.password, region_id=region.id, country_code=region.country_code, city_name=None,
+                supplier_id=source.supplier_id if source else None, procurement_id=source.id if source else None,
+                source_ref=upstream_no, ip_type=None, expires_at=None, order=order)
+        if (not asset or asset.order_id not in {None, order.id} or asset.source_ref != upstream_no
+                or asset.customer_id not in {None, order.customer_id} or asset.line_id):
+            continue
+        account.expires_at = asset.expires_at
+        account.line_index = provision.line_index
+        accounts.append(account)
+        endpoints.append(configured_endpoint(db, provision))
+    if order.status == "pending_transit" and accounts:
+        order.status = "pending_delivery"
+        db.flush()
+    return _create_customer_lines(db, order=order, customer=customer, accounts=accounts, endpoints=endpoints,
+                                  region=region, now=_utcnow(), upstream_order_no=upstream_no)
 
 
 def deliver_pending_transit(db: Session, order: Order, *, actor=None) -> list[int]:
@@ -516,11 +567,11 @@ def deliver_pending_transit(db: Session, order: Order, *, actor=None) -> list[in
     幂等：已 configured 的中转记录直接复用原链接；线路靠 ``claim_delivery_slot``
     原子占位，重复点击不会多建线路。
     """
-    from types import SimpleNamespace
-
     from app.services.transit_service import retry_provision
 
-    if order.status != "pending_transit":
+    order = db.scalar(select(Order).where(Order.id == order.id).with_for_update().execution_options(populate_existing=True))
+    if (order.order_type != "purchase" or order.status not in {"pending_transit", "partially_delivered"}
+            or order.refunded_quantity or order.payment_status not in {"paid", "manually_confirmed", "credit_approved"}):
         raise ValueError("订单不在待配中转状态")
     customer = db.scalar(select(Customer).where(
         Customer.id == order.customer_id, Customer.is_deleted.is_(False)))
@@ -535,22 +586,20 @@ def deliver_pending_transit(db: Session, order: Order, *, actor=None) -> list[in
               detail=f"客户={customer.name} 地区={region.name} 数量={order.quantity}",
               order_id=order.id, actor=actor)
 
-    endpoints = retry_provision(db, order=order)
-    # 出口账密已经在上次配置时加密留档，这里只要占位对象跑通交付循环
-    placeholders = [SimpleNamespace(expires_at=None, ip="", host="", port=0) for _ in endpoints]
-
-    # claim_delivery_slot 只认 pending_delivery / partially_delivered：
-    # 中转已经配好，这一步是真正可以交付了，才推进状态。
-    order.status = "pending_delivery"
-    db.flush()
-
     record = db.scalar(select(Procurement).where(
         Procurement.order_id == order.id, Procurement.line_index == 0))
     upstream_no = record.external_order_no if record and record.external_order_no else order.order_no
-    created = _create_customer_lines(
-        db, order=order, customer=customer, accounts=placeholders, endpoints=endpoints,
-        region=region, now=_utcnow(), upstream_order_no=upstream_no,
-    )
+    try:
+        retry_provision(db, order=order)
+    except (TransitNotConfigured, TransitProvisionError):
+        # 面板操作无法随数据库回滚。保留已建入站、序号和退避计数，避免下一轮重复创建。
+        _deliver_configured(db, order, customer, region, upstream_no)
+        db.commit()
+        raise
+    created = _deliver_configured(db, order, customer, region, upstream_no)
+    if order.delivered_quantity != order.quantity:
+        db.commit()
+        raise TransitNotConfigured("已配置数量或台账与订单不符，请人工核对")
 
     if record is not None:
         record.status = "succeeded"
@@ -569,7 +618,7 @@ def deliver_pending_transit(db: Session, order: Order, *, actor=None) -> list[in
 
     notify_order_parties(
         db, customer, order, "线路已开通",
-        f"订单 {order.order_no} 的专线中转已配置完成，共 {len(created)} 条线路，"
+        f"订单 {order.order_no} 的专线中转已配置完成，共 {order.delivered_quantity} 条线路，"
         "可在「我的线路」查看连接信息。",
         "delivery",
     )
@@ -607,11 +656,18 @@ def apply_upgrade_transit(db: Session, order_id: int) -> str:
         attach_upgrade_transit,
     )
 
-    order = db.get(Order, order_id)
+    order = db.scalar(select(Order).where(Order.id == order_id).with_for_update().execution_options(populate_existing=True))
     if order is None or order.order_type != "upgrade" or not order.renewal_line_id:
         return "skipped"
-    line = db.get(CustomerLine, order.renewal_line_id)
-    if line is None or line.status == "deleted":
+    line = db.scalar(select(CustomerLine).where(CustomerLine.id == order.renewal_line_id,
+                     CustomerLine.customer_id == order.customer_id).with_for_update().execution_options(populate_existing=True))
+    if line is None or line.status not in {"active", "pending_transit"} or line.expires_at <= _utcnow():
+        return "skipped"
+    if order.status == "completed" and order.renewal_completed_at and line.status == "active":
+        return "active"
+    if order.status != "pending_transit" and not (order.status == "completed" and line.status == "pending_transit"):
+        return "skipped"
+    if line.product_id not in {order.previous_product_id, order.product_id}:
         return "skipped"
 
     product = db.get(Product, order.product_id)
@@ -623,21 +679,24 @@ def apply_upgrade_transit(db: Session, order_id: int) -> str:
         endpoint = attach_upgrade_transit(db, order=order, line=line)
     except (TransitNotConfigured, TransitProvisionError) as exc:
         # 客户仍然能用原来的直连地址，所以这里不是故障单，只是"还没好"
-        line.status = "pending_transit"
+        order.status = "pending_transit"
         write_log(db, "error", "transit", "upgrade_transit_failed",
                   f"升级单 {order.order_no} 中转未完成：{getattr(exc, 'code', 'NOT_READY')}",
                   detail=str(exc)[:800], order_id=order.id, line_id=line.id)
         db.commit()
         return "pending_transit"
     except Exception as exc:  # noqa: BLE001 - 面板侧的意外异常也要落在可恢复状态
-        line.status = "pending_transit"
+        order.status = "pending_transit"
         write_log(db, "error", "transit", "upgrade_transit_failed",
                   f"升级单 {order.order_no} 中转异常：{type(exc).__name__}",
                   detail=str(exc)[:800], order_id=order.id, line_id=line.id)
         db.commit()
         return "pending_transit"
 
+    line.product_id = order.product_id
     line.status = "active" if line.expires_at and line.expires_at > _utcnow() else "expired"
+    order.status = "completed"
+    order.renewal_completed_at = _utcnow()
     write_audit(db, None, "upgrade_transit_ready", "customer_line", line.id,
                 f"升级单={order.order_no}; 入口={endpoint.server}:{endpoint.port}")
     write_log(db, "info", "transit", "upgrade_transit_ready",

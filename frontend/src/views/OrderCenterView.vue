@@ -2,6 +2,7 @@
 import BrandLogo from '../components/BrandLogo.vue'
 import LineUpgradeDialog from '../components/LineUpgradeDialog.vue'
 import TablePager from '../components/TablePager.vue'
+import OrderSettlement from '../components/OrderSettlement.vue'
 import { computed, onMounted, reactive, ref, watch } from 'vue'
 import { AlertTriangle, ArrowDownUp, Boxes, CalendarDays, Check, CircleDollarSign, Clock3, Database, FilePlus2, Filter, LogOut, Menu, PackageSearch, RefreshCw, ShieldOff, Users, X } from 'lucide-vue-next'
 import { useRoute, useRouter } from 'vue-router'
@@ -199,6 +200,8 @@ function money(value, digits = 2) {
   return value == null ? '—' : `¥${Number(value).toFixed(digits)}`
 }
 function stateLabel(status) {
+  const extra = { renewal_pending: '续费处理中', renewal_exception: '续费异常', replacement_required: '待确认更换 IP', partially_refunded: '部分已退', refunded: '已退款', renewal: '待续费收款' }
+  if (extra[status]) return extra[status]
   return ({ active: '使用中', expired: '已到期', disabled: '已停用', pending_payment: '待付款', pending_confirm: '待审核', paid: '已付款', pending_delivery: '待交付', pending_transit: '待开通中转', partially_delivered: '部分交付', delivered: '已交付', cancelled: '已取消', completed: '已完成' })[status] || status || '未知'
 }
 function stateTone(status) {
@@ -556,6 +559,7 @@ onMounted(load)
               <div class="order-filters">
                 <select v-model="orderStatus">
                   <option value="">全部状态</option>
+                  <option value="credit_approved">赊账未收</option>
                   <option v-for="value in orderStatusOptions" :key="value" :value="value">
                     {{ stateLabel(value) }}（{{ orderStatusCounts[value] }}）
                   </option>
@@ -563,7 +567,7 @@ onMounted(load)
                 <input v-model="orderKeyword" placeholder="订单号 / 客户名" maxlength="80" />
               </div>
               <div v-if="!orders.length" class="empty-state"><PackageSearch :size="22" /><b>还没有订单</b><span>创建订单后会在此记录客户、价格与处理状态。</span></div>
-              <div v-else class="table-wrap order-table"><table><thead><tr><th class="idx-column">#</th><th>订单编号</th><th>客户</th><th>产品 / 国家</th><th>来源</th><th>订单性质</th><th>数量</th><th>售价</th><th>成本快照</th><th>状态</th></tr></thead><tbody><tr v-for="(order, index) in orders" :key="order.id"><td class="idx-column">{{ (orderPage - 1) * orderPageSize + index + 1 }}</td><td><b>{{ order.order_no }}</b><small>{{ formatDateTime(order.created_at) }}</small></td><td>{{ order.customer_name }}</td><td><b>{{ order.product_name }}</b><small>{{ order.region_name || '—' }}</small></td><td><span class="source-label" :data-source="order.source_type">{{ order.source_type === 'resource_pool' ? '资源池 1' : '玖玖云' }}</span></td><td><span class="nature-label" :data-nature="orderNature(order).kind" :title="orderNature(order).hint">{{ orderNature(order).label }}</span></td><td>{{ order.quantity }}</td><td>{{ money(order.total_amount) }}</td><td>{{ order.supplier_cost == null ? '—' : money(order.supplier_cost, 4) }}</td><td><span class="state-label" :data-tone="stateTone(order.status)">{{ stateLabel(order.status) }}</span></td></tr></tbody></table>
+              <div v-else class="table-wrap order-table"><table><thead><tr><th class="idx-column">#</th><th>订单编号</th><th>客户</th><th>产品 / 国家</th><th>来源</th><th>订单性质</th><th>数量</th><th>售价</th><th>成本快照</th><th>状态</th><th>收款与履约</th></tr></thead><tbody><tr v-for="(order, index) in orders" :key="order.id"><td class="idx-column">{{ (orderPage - 1) * orderPageSize + index + 1 }}</td><td><b>{{ order.order_no }}</b><small>{{ formatDateTime(order.created_at) }}</small></td><td>{{ order.customer_name }}</td><td><b>{{ order.product_name }}</b><small>{{ order.region_name || '—' }}</small></td><td><span class="source-label" :data-source="order.source_type">{{ order.source_type === 'resource_pool' ? '资源池 1' : '玖玖云' }}</span></td><td><span class="nature-label" :data-nature="orderNature(order).kind" :title="orderNature(order).hint">{{ orderNature(order).label }}</span></td><td>{{ order.quantity }}<small v-if="order.order_type === 'purchase'">已交付 {{ order.delivered_quantity }} · 已退 {{ order.refunded_quantity || 0 }}</small></td><td>{{ money(order.total_amount) }}</td><td>{{ order.supplier_cost == null ? '—' : money(order.supplier_cost, 4) }}</td><td><span class="state-label" :data-tone="stateTone(order.status)">{{ stateLabel(order.status) }}</span><small v-if="order.payment_status === 'credit_approved'">赊账待收 {{ money(order.total_amount) }}</small></td><td><OrderSettlement :order="order" @changed="loadOrders" /></td></tr></tbody></table>
                 <TablePager :page="orderPage" :total="orderTotal" :page-size="orderPageSize" :count="orders.length" unit="笔订单" @change="changeOrderPage" />
               </div>
             </section>

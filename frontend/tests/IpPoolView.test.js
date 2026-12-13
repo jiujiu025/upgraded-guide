@@ -6,7 +6,7 @@
 // 3) 批量粘贴要把重复与格式错误的行数如实说明，不能静默吞掉；
 // 4) 使用中的 IP 不显示"停用"，避免误操作把客户线路对应的台账标停。
 import { flushPromises, mount } from '@vue/test-utils'
-import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 const api = vi.hoisted(() => ({
   getIpPoolSummary: vi.fn(),
@@ -57,6 +57,8 @@ beforeEach(() => {
   })
 })
 
+afterEach(() => vi.restoreAllMocks())
+
 async function mountPage() {
   const wrapper = mount(IpPoolView)
   await flushPromises()
@@ -64,6 +66,68 @@ async function mountPage() {
 }
 
 describe('IpPoolView', () => {
+  it('无时区的到期时间按后端 UTC 核对，不能误禁用仍然有效的 IP', async () => {
+    vi.spyOn(Date, 'now').mockReturnValue(Date.parse('2026-12-13T10:00:00Z'))
+    api.getIpAssets.mockResolvedValue({ data: { total: 2, items: [
+      { ...assets[0], expires_at: '2026-12-13T10:01:00.000000' },
+      { ...assets[1], expires_at: '2026-12-13T18:00:00+08:00' },
+    ] } })
+    const wrapper = await mountPage()
+    expect(wrapper.findAll('.ip-tr .ip-check').map((button) => button.element.disabled)).toEqual([false, true])
+  })
+
+  it('退款入口清空临期、国家、搜索和旧勾选，核实取消时不调用释放', async () => {
+    const item = { ...assets[0], status: 'refund_hold', updated_at: '2026-12-13T00:01:02.123456' }
+    api.getIpPoolSummary.mockResolvedValue({ data: { refund_hold: 53, expiring_7: 1 } })
+    const wrapper = await mountPage()
+    await wrapper.get('.ip-due:not(.ip-refunds)').trigger('click')
+    await flushPromises()
+    await wrapper.get('.ip-facet-bar .facet-chip:not(.on)').trigger('click')
+    await flushPromises()
+    await wrapper.get('.ip-search input').setValue('其他订单')
+    await wrapper.get('.ip-toolbar .ip-check').trigger('click')
+    api.getIpAssets.mockResolvedValue({ data: { total: 53, items: [item] } })
+    const entry = wrapper.get('.ip-refunds')
+    expect(entry.get('strong').text()).toBe('53')
+    await entry.trigger('click')
+    await flushPromises()
+    expect(api.getIpAssets).toHaveBeenLastCalledWith({ status: 'refund_hold', page: 1, page_size: 50 })
+    expect(wrapper.get('.ip-search input').element.value).toBe('')
+    expect(wrapper.get('.ip-toolbar .ip-primary').element.disabled).toBe(true)
+    expect(wrapper.get('.ip-toolbar .ip-check').element.disabled).toBe(true)
+    expect(wrapper.get('.ip-tr .ip-check').element.disabled).toBe(true)
+    expect(wrapper.find('.ip-forward .ip-link').exists()).toBe(false)
+    expect(wrapper.get('.ip-table').text()).toContain('#9')
+    expect(wrapper.get('.ip-table').text()).toContain('#33')
+    expect(wrapper.get('.ip-table').text()).toContain(item.source_ref)
+    const confirm = vi.spyOn(window, 'confirm').mockReturnValueOnce(false).mockReturnValueOnce(true)
+    const release = wrapper.get('.ip-ops button')
+    await release.trigger('click')
+    expect(confirm).toHaveBeenCalledOnce()
+    expect(api.releaseIpAsset).not.toHaveBeenCalled()
+    api.releaseIpAsset.mockResolvedValue({ data: { status: 'idle' } })
+    api.getIpAssets.mockResolvedValue({ data: { total: 0, items: [] } })
+    await release.trigger('click')
+    await flushPromises()
+    expect(api.releaseIpAsset).toHaveBeenCalledWith(item.id, true, item.updated_at)
+    expect(wrapper.find('.ip-table').exists()).toBe(false)
+  })
+
+  it('已勾选的 IP 转为待处置后，刷新和全选都不再把它交给转发接口', async () => {
+    const wrapper = await mountPage()
+    await wrapper.get('.ip-tr .ip-check').trigger('click')
+    api.getIpAssets.mockResolvedValue({ data: { total: 2, items: [{ ...assets[0], status: 'refund_hold' }, assets[1]] } })
+    await wrapper.get('.ip-actions .ip-ghost').trigger('click')
+    await flushPromises()
+    expect(wrapper.get('.ip-toolbar .ip-primary').element.disabled).toBe(true)
+    await wrapper.get('.ip-toolbar .ip-check').trigger('click')
+    await wrapper.get('.ip-toolbar .ip-primary').trigger('click')
+    api.forwardIpAssets.mockResolvedValue({ data: { succeeded: 1, failed: 0, results: [] } })
+    await wrapper.get('.ip-dialog footer .ip-primary').trigger('click')
+    await flushPromises()
+    expect(api.forwardIpAssets).toHaveBeenCalledWith({ asset_ids: [2], vps_id: 1 })
+  })
+
   it('列表显示来源、地区、号段、使用方与转发入口', async () => {
     const wrapper = await mountPage()
     const text = wrapper.text()
