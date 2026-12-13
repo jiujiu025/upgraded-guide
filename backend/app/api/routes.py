@@ -45,13 +45,13 @@ from app.services.order_service import (
     notify_order_parties, settle_renewal, settle_upgrade,
 )
 from app.services.pricing_service import (
-    SELLABLE_PERIODS, PricingError, monthly_price_for, periods_of, unit_price_for,
+    BASE_PERIOD_DAYS, SELLABLE_PERIODS, PricingError, monthly_price_for, periods_of, unit_price_for,
 )
 from app.services.invite_code_service import (
     create_invite_code, disable_codes_of_sales, disable_invite_code, lookup_active_code, normalize_code,
 )
 from app.data.site_catalog import (
-    CATEGORY_TO_LINE, LINE_LABELS, LINE_ORDER, LINE_SUBTITLES, LIVE_SPEC_LABELS, continent_of,
+    ACTIVE_CATEGORIES, CATEGORY_TO_LINE, LINE_LABELS, LINE_ORDER, LINE_SUBTITLES, LIVE_SPEC_LABELS, continent_of,
     popularity_of,
 )
 from app.services.supplier_service import RESOURCE_CATEGORY_CODES
@@ -1109,18 +1109,22 @@ def _build_catalog(db: Session, *, with_price: bool) -> list[dict]:
     2. 池维度：某个池上架了该国家即可见；池级与平台级记录取并集。
     3. 上架了但没报价：仍然出现，展示「暂无报价」且不可下单（这是管理员的有意决定）。
 
-    ``with_price=False`` 时不返回任何金额与 offer，未登录用户拿不到价格。
+    ``with_price=False`` 时保留规格及可购标志，不返回金额。
     """
     regions = _active_regions(db)
     listed = _listed_cells(db)
     known_cells = _all_product_cells(db)
 
-    # 先把每条线上"哪些国家有商品"统计出来，再决定每个格子要不要出现。
-    priced: dict[str, dict[int, list]] = {line: {} for line in LINE_ORDER}
-    for product, region in _catalog_rows(db):
-        line = _site_line_of(product)
-        if line:
-            priced.setdefault(line, {}).setdefault(region.id, []).append(product)
+    rows = _catalog_rows(db)
+    offered_cells = {(_site_line_of(product), region.id) for product, region in rows}
+    # 商品缓存价可能滞后；一次读取真正能报价的月价，访客也按同样的规则计数。
+    monthly_prices = {
+        (category, country): price for category, country, price in db.execute(
+            select(RetailPriceRule.resource_category, RetailPriceRule.country_code, RetailPriceRule.unit_price)
+            .where(RetailPriceRule.billing_days == BASE_PERIOD_DAYS, RetailPriceRule.unit_price > 0,
+                   RetailPriceRule.resource_category.in_(ACTIVE_CATEGORIES))
+        )
+    }
 
     groups: dict[str, dict] = {}
     for line in sorted(LINE_ORDER, key=lambda code: LINE_ORDER[code]):
@@ -1129,8 +1133,7 @@ def _build_catalog(db: Session, *, with_price: bool) -> list[dict]:
             key = (line, region.id)
             if key not in listed:
                 continue  # 人工上架制：没上架就不出现
-            has_offer = region.id in priced.get(line, {})
-            if not has_offer and key in known_cells:
+            if key not in offered_cells and key in known_cells:
                 continue  # 商品被停用：跟随下架，不展示"暂无报价"的假入口
             entries[region.id] = {
                 "id": region.id,
@@ -1150,10 +1153,12 @@ def _build_catalog(db: Session, *, with_price: bool) -> list[dict]:
             "name": LINE_LABELS[line],
             "min_price": None,
             "periods": set(),
+            "sellable_periods": set(),
+            "sellable_min_price": None,
             "in_stock": False,
             "regions": entries,
         }
-    for product, region in _catalog_rows(db):
+    for product, region in rows:
         line = _site_line_of(product)
         group = groups.get(line) if line else None
         if group is None:
@@ -1162,8 +1167,17 @@ def _build_catalog(db: Session, *, with_price: bool) -> list[dict]:
         if entry is None:
             continue
         # 周期档位按商品的 30 天基础价线性派生，与定价服务口径一致。
-        for days in (SELLABLE_PERIODS if product.billing_days == 30 else (product.billing_days,)):
-            group["periods"].add(days)
+        periods = SELLABLE_PERIODS if product.billing_days == BASE_PERIOD_DAYS else (product.billing_days,)
+        group["periods"].update(periods)
+        country = (region.country_code or "").strip().upper()
+        monthly = monthly_prices.get((product.resource_category, country)) if country else None
+        purchasable = bool(product.is_in_stock and monthly is not None and product.billing_days > 0
+                           and product.billing_days % BASE_PERIOD_DAYS == 0)
+        if purchasable:
+            group["sellable_periods"].update(periods)
+            if with_price:
+                current = group["sellable_min_price"]
+                group["sellable_min_price"] = monthly if current is None else min(current, monthly)
         group["in_stock"] = group["in_stock"] or bool(product.is_in_stock)
         entry["in_stock"] = entry["in_stock"] or bool(product.is_in_stock)
         # 未登录也要能选「产品 → 国家 → 规格」，所以 offer 结构照发，只把金额抹掉。
@@ -1178,6 +1192,7 @@ def _build_catalog(db: Session, *, with_price: bool) -> list[dict]:
             "billing_days": product.billing_days,
             "unit_price": price,
             "in_stock": bool(product.is_in_stock),
+            "purchasable": purchasable,
             "spec": LIVE_SPEC_LABELS.get(product.resource_category or ""),
         })
     result = []
@@ -1189,6 +1204,8 @@ def _build_catalog(db: Session, *, with_price: bool) -> list[dict]:
             "subtitle": LINE_SUBTITLES.get(group["code"]),
             "min_price": group["min_price"],
             "periods": sorted(group["periods"]),
+            "sellable_periods": sorted(group["sellable_periods"]),
+            "sellable_min_price": group["sellable_min_price"],
             "region_count": len(group["regions"]),
             "in_stock": group["in_stock"],
             "regions": list(group["regions"].values()),
@@ -1198,11 +1215,18 @@ def _build_catalog(db: Session, *, with_price: bool) -> list[dict]:
 
 def _catalog_payload(db: Session, *, with_price: bool) -> dict:
     lines = _build_catalog(db, with_price=with_price)
+    product_ids, region_ids = set(), set()
+    for line in lines:
+        for region in line["regions"]:
+            for offer in region["offers"]:
+                if offer["purchasable"]:
+                    product_ids.add(offer["product_id"])
+                    region_ids.add(region["id"])
     return {
         "lines": lines,
         "price_visible": with_price,
-        "product_count": len(_catalog_rows(db)),
-        "region_count": len(_active_regions(db)),
+        "product_count": len(product_ids),
+        "region_count": len(region_ids),
     }
 
 
@@ -1224,7 +1248,7 @@ def public_catalog(db: Session = Depends(get_db), _: None = Depends(enforce_publ
 
 @router.get("/public/catalog/{code}")
 def public_catalog_detail(code: str, db: Session = Depends(get_db), _: None = Depends(enforce_public_rate_limit)):
-    """未登录可见的产品线详情：地区与周期，不含价格与 offer。"""
+    """未登录可见的产品线详情：地区、周期与规格，不含价格。"""
     return _catalog_line(db, code, with_price=False)
 
 
